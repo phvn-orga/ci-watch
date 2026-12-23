@@ -1,0 +1,11 @@
+{
+  "name": "ci-watch",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "ci-watch",
+      "source": "./plugin",
+      "description": "Tells the session when each CI run it triggered ends, on GitHub and Azure DevOps."
+    }
+  ]
+}
