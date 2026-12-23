@@ -59,10 +59,12 @@ export type EndedRun = {
 export type CiWatch = {
   /** The session was told this conversation that the mod follows its CI, so not to watch it itself. */
   isTold: boolean
-  /** A compaction summarized that away: told again at the main thread's next prompt, turn or command. */
+  /** A compaction summarized that away: told again at the main thread's next prompt, turn end or command. */
   mustTell: boolean
-  /** The main thread's messages counted last, to notice a compaction no event reported. */
-  messages: number | null
+  /** The session id the state is for: another one is another conversation (a /clear, a resume, a branch). */
+  conversation: string | null
+  /** The id of the main conversation's first message when last read: gone in the same conversation, it was compacted. */
+  head: string | null
   /** What keeps a CLI from being used (`gh is not signed in...`), each said once until it works again. */
   issues: string[]
 }

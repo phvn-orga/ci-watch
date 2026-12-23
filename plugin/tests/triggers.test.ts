@@ -69,20 +69,32 @@ test('several triggers in one line come in order', () => {
   expect(one('git push -u origin feat && gh pr create --fill').map(t => t.kind)).toEqual(['push', 'gh-pr'])
 })
 
-const refs = (current: string, remotes: Record<string, string>) =>
-  [`* aaa refs/heads/${current}`, ...Object.entries(remotes).map(([ref, sha]) => `  ${sha} refs/remotes/${ref}`)].join('\n')
+const refs = (current: string, remotes: Record<string, string>, heads: Record<string, string> = {}) =>
+  [
+    `* ${remotes[`origin/${current}`] ?? 'aaa'} refs/heads/${current}`,
+    ...Object.entries(heads).map(([b, sha]) => `  ${sha} refs/heads/${b}`),
+    ...Object.entries(remotes).map(([ref, sha]) => `  ${sha} refs/remotes/${ref}`),
+  ].join('\n')
 
 test('what a push sent: the remote-tracking branches it moved among those it named', () => {
   const before = parseRefs(refs('feat', { 'origin/HEAD': 'm0', 'origin/main': 'm0', 'origin/feat': 'f0', 'origin/other': 'o0' }))
   expect(before.current).toBe('feat')
-  // Another worktree pushed `other` meanwhile: not this push's.
-  const after = parseRefs(refs('feat', { 'origin/HEAD': 'm0', 'origin/main': 'm0', 'origin/feat': 'f1', 'origin/other': 'o1', 'origin/new': 'n1' }))
+  // Local branches stand where the push sends them; `other` moved by another worktree's fetch.
+  const after = parseRefs(refs('feat', { 'origin/HEAD': 'm0', 'origin/main': 'm0', 'origin/feat': 'f1', 'origin/other': 'o1', 'origin/new': 'n1' }, { new: 'n1', other: 'o0' }))
   const push = (branches: (Trigger & { kind: 'push' })['branches'], remote: string | null = null) => pushed({ kind: 'push', dir: CWD, remote, branches }, before, after)
   expect(push('current')).toEqual([{ remote: 'origin', branch: 'feat', sha: 'f1' }])
   expect(push(['HEAD'], 'origin')).toEqual([{ remote: 'origin', branch: 'feat', sha: 'f1' }])
   expect(push(['new'])).toEqual([{ remote: 'origin', branch: 'new', sha: 'n1' }])
-  expect(push('all').map(p => p.branch)).toEqual(['feat', 'other', 'new'])
+  // `--all` names no branch: only what moved to a local branch's head is its doing.
+  expect(push('all').map(p => p.branch)).toEqual(['feat', 'new'])
   expect(push('current', 'upstream')).toEqual([])
   // Nothing moved: everything was up to date.
   expect(pushed({ kind: 'push', dir: CWD, remote: null, branches: 'current' }, before, before)).toEqual([])
+})
+
+test('a push naming no branch follows the current one only where it moved to its head', () => {
+  const before = parseRefs(refs('feat', { 'origin/feat': 'f0' }))
+  // Another worktree fetched someone's push of `feat` meanwhile: not this one's.
+  const fetched = parseRefs(['* f1 refs/heads/feat', '  x9 refs/remotes/origin/feat'].join('\n'))
+  expect(pushed({ kind: 'push', dir: CWD, remote: null, branches: 'current' }, before, fetched)).toEqual([])
 })

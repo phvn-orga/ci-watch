@@ -1,8 +1,8 @@
 // The CLIs the mod reads the forges with, `git`, `gh` and `az`, each run by
 // its argument vector, never through a shell. A CLI missing or signed out is
 // said once, in a toast and in the command's text, and said again only after
-// it worked in between; a call that fails otherwise is tried again at the
-// next check.
+// it worked in between; a call that fails otherwise (a timeout, the network)
+// is tried again at the next check.
 
 import type { EngineInterface } from 'claude-code'
 
@@ -50,25 +50,50 @@ async function noteIssue($: $, cli: Cli, issue: string | null) {
   if (isNew && issue !== null) $.ui.toast(`ci-watch: ${issue}`, { timeoutMs: 8000 })
 }
 
+const TIMEOUT_MS = 30_000
+
+/** One start of a command: what it answered, or why it gave none. */
+async function attempt($: $, argv: readonly string[], init: { timeoutMs: number; cwd?: string }) {
+  const at = await $.clock.now()
+  try {
+    return await $.process.run(argv, init)
+  } catch {
+    // The engine rejects both a command that cannot start and one that outran
+    // its time: only the time tells them apart.
+    return (await $.clock.now()) - at >= init.timeoutMs - 1000 ? 'timeout' : 'unstarted'
+  }
+}
+
+/**
+ * What a command printed when it exited 0, or why not: `broken` when its CLI
+ * cannot work (missing, signed out), `transient` for anything a later try may
+ * get past (a timeout, a network error, a failure of its own).
+ */
+export type Ran = { stdout: string; stderr: string } | { failure: 'broken' | 'transient' }
+
 /**
  * Runs `cli` with `args` in `cwd`. On Windows `az` is a batch file, which a
  * process started without a shell may not find under its bare name: it is
- * tried as `az.cmd` before being said missing.
+ * tried as `az.cmd` too. A command that cannot start is said missing only when
+ * its CLI cannot start alone either (`--version`, from the session's folder):
+ * a folder gone is no missing CLI.
  */
-export async function run($: $, cli: Cli, args: readonly string[], cwd?: string): Promise<Out> {
-  const init = { timeoutMs: 30_000, ...(cwd === undefined ? {} : { cwd }) }
-  let r
-  try {
-    r = await $.process.run([cli, ...args], init)
-  } catch {
-    try {
-      if (cli !== 'az') throw new Error('missing')
-      r = await $.process.run(['az.cmd', ...args], init)
-    } catch {
-      // git missing says nothing of the forges: only a forge's CLI is an issue to tell.
-      if (cli !== 'git') await noteIssue($, cli, ISSUES[cli].missing)
-      return null
+export async function exec($: $, cli: Cli, args: readonly string[], cwd?: string): Promise<Ran> {
+  const names = cli === 'az' ? ['az', 'az.cmd'] : [cli]
+  const init = { timeoutMs: TIMEOUT_MS, ...(cwd === undefined ? {} : { cwd }) }
+  let r: Awaited<ReturnType<typeof attempt>> = 'unstarted'
+  for (const name of names) {
+    r = await attempt($, [name, ...args], init)
+    if (r !== 'unstarted') break
+  }
+  if (r === 'timeout') return { failure: 'transient' }
+  if (r === 'unstarted') {
+    for (const name of names) {
+      if ((await attempt($, [name, '--version'], { timeoutMs: 10_000 })) !== 'unstarted') return { failure: 'transient' }
     }
+    // git missing says nothing of the forges: only a forge's CLI is an issue to tell.
+    if (cli !== 'git') await noteIssue($, cli, ISSUES[cli].missing)
+    return { failure: 'broken' }
   }
   if (r.exitCode === 0) {
     if (cli !== 'git') await noteIssue($, cli, null)
@@ -77,10 +102,12 @@ export async function run($: $, cli: Cli, args: readonly string[], cwd?: string)
   const said = `${r.stderr}\n${r.stdout}`
   if (cli === 'az' && NO_DEVOPS.test(said)) await noteIssue($, cli, AZ_DEVOPS)
   else if (SIGNED_OUT[cli]?.test(said) || (cli === 'gh' && r.exitCode === 4)) await noteIssue($, cli, ISSUES[cli].signedOut)
-  return null
+  else return { failure: 'transient' }
+  return { failure: 'broken' }
 }
 
-/** Whether `cli` has an issue recorded that keeps it from working at all. */
-export function isBroken(issues: readonly string[], cli: Cli): boolean {
-  return issues.some(i => i === ISSUES[cli].missing || i === ISSUES[cli].signedOut || (cli === 'az' && i === AZ_DEVOPS))
+/** What a command printed when it exited 0; null when it failed, an issue of its CLI recorded. */
+export async function run($: $, cli: Cli, args: readonly string[], cwd?: string): Promise<Out> {
+  const r = await exec($, cli, args, cwd)
+  return 'failure' in r ? null : r
 }

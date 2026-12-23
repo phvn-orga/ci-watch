@@ -13,7 +13,7 @@ type $ = EngineInterface
 // version stored, which outlives a reload.
 const follows = atom({ plugin: 'ci-watch', key: 'follows' } as const, [] as CiFollow[], { shape: 'follows-1' })
 const latest = atom({ plugin: 'ci-watch', key: 'latest' } as const, [] as EndedRun[], { shape: 'latest-1' })
-const watch = atom({ plugin: 'ci-watch', key: 'watch' } as const, EMPTY_WATCH, { shape: 'watch-1' })
+const watch = atom({ plugin: 'ci-watch', key: 'watch' } as const, EMPTY_WATCH, { shape: 'watch-2' })
 
 export function readFollows($: $) {
   return read($, follows)

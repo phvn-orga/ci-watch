@@ -4,7 +4,7 @@
 
 import type { EngineInterface, Register } from 'claude-code'
 
-import { afterBash, beforeBash, checkSoon, followCi, forget, tell } from './follow'
+import { afterBash, beforeBash, checkSoon, followCi, forget, headOf, isGone, tell } from './follow'
 import type { FollowInput } from './follow'
 import { describeWatch, INSTRUCTION } from './runs'
 import { readFollows, readLatest, readWatch, updateWatch } from './state'
@@ -45,9 +45,6 @@ function toolInput(e: Record<string, unknown>): FollowInput {
   return input
 }
 
-// The conversation followed for: a /clear or a resume binds another.
-let conversation: string | undefined
-
 /** The folder a call runs in, as Git Bash and `git` take it on Windows too (`C:/x`). */
 async function cwdOf($: $) {
   const cwd = await $.session.cwd()
@@ -55,26 +52,38 @@ async function cwdOf($: $) {
 }
 
 /**
- * At the main thread's prompt, turn or Bash call: tells again what a
- * compaction summarized away. `isCounting` at a prompt and a turn: the main
- * thread's messages are counted, and fewer than last time is a compaction or
- * a rewind no `session.compact` reported (a built-in plugin may withhold it).
+ * At the main thread's prompt, turn end or Bash call: tells again what a
+ * compaction summarized away, while something is followed. The engine's
+ * `session.compact` marks it (`mustTell`); a built-in plugin may withhold that
+ * event, so `isReading`, at a prompt and a turn end, reads the history too:
+ * under the same session id, the conversation's oldest row as last seen gone
+ * means it was compacted or rewound. Another session id is another
+ * conversation (a /clear, a resume, a branch): what was followed was the
+ * other one's.
  */
-async function tellAgain($: $, isCounting: boolean) {
+async function tellAgain($: $, isReading: boolean) {
+  const conversation = await $.session.id()
   const w = await readWatch($)
+  if (w.conversation !== null && w.conversation !== conversation) return forget($, conversation)
   if (!w.isTold) return
   let mustTell = w.mustTell
-  let messages = w.messages
-  if (isCounting) {
-    messages = (await $.session.messages({ as: 'api' })).length
-    if (w.messages !== null && messages < w.messages) mustTell = true
+  let head = w.head
+  if (isReading) {
+    if (head !== null && (await isGone($, head))) {
+      mustTell = true
+      head = null
+    }
+    if (head === null) head = await headOf($)
   }
-  if (mustTell && (await tell($, INSTRUCTION)).deny === undefined) {
-    mustTell = false
-    // The row just told counts: the next count does not take it for a compaction.
-    if (isCounting) messages = (await $.session.messages({ as: 'api' })).length
+  let isTold = true
+  if (mustTell) {
+    // With nothing followed, it waits for the next follow, which tells it.
+    if ((await readFollows($)).length === 0) {
+      isTold = false
+      mustTell = false
+    } else if ((await tell($, INSTRUCTION)).deny === undefined) mustTell = false
   }
-  if (mustTell !== w.mustTell || messages !== w.messages) await updateWatch($, x => ({ ...x, mustTell, messages }))
+  if (mustTell !== w.mustTell || head !== w.head || !isTold) await updateWatch($, x => ({ ...x, isTold, mustTell, head }))
 }
 
 export const register: Register = on => {
@@ -86,7 +95,10 @@ export const register: Register = on => {
       inputSchema: TOOL_INPUT,
       searchHint: 'follow CI pipeline runs of a branch, pull request, commit or run',
     })
-    conversation = await $.session.id()
+    const conversation = await $.session.id()
+    const w = await readWatch($)
+    if (w.conversation === null) await updateWatch($, x => ({ ...x, conversation }))
+    else if (w.conversation !== conversation) await forget($, conversation)
     // A reload: what was followed before it is checked again.
     if ((await readFollows($)).length > 0) checkSoon($)
     return next(e)
@@ -95,10 +107,7 @@ export const register: Register = on => {
   // Another conversation starts over: the runs followed were the other one's to hear.
   on('session.load', async ($, e, next) => {
     const result = await next(e)
-    if ('id' in result && typeof result.id === 'string' && result.id !== conversation) {
-      conversation = result.id
-      await forget($)
-    }
+    if ('id' in result && typeof result.id === 'string' && result.id !== (await readWatch($)).conversation) await forget($, result.id)
     return result
   })
 
@@ -115,24 +124,31 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('turn.start', async ($, e, next) => {
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
     if (e.agentId === undefined) await tellAgain($, true).catch(() => undefined)
-    return next(e)
+    return result
   })
 
-  // A command that triggers runs is read before it runs (what a push may
-  // move) and followed once it succeeded. A workflow's agents are left out:
-  // their CI is the workflow's.
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  // A command that triggers runs is read once allowed to run, right before it
+  // does (what a push may move: a permission prompt may last), and followed
+  // once it succeeded. A workflow's agents are left out: their CI is the
+  // workflow's.
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (e.agentId === undefined) await tellAgain($, false).catch(() => undefined)
     const pending = mayTrigger(e.command) ? await beforeBash($, e.command, await cwdOf($)).catch(() => null) : null
     const result = await next(e)
-    if (pending === null || result.deny !== undefined || result.isError === true) return result
-    const out = result.result as { stdout?: unknown; stderr?: unknown; interrupted?: unknown; backgroundTaskId?: unknown }
-    // Still running in the background, or stopped: how it ends is not known.
-    if (out.interrupted === true || typeof out.backgroundTaskId === 'string') return result
-    const isWorkflow = e.agentId !== undefined && !(await $.agent.list().catch(() => [])).some(a => a.id === e.agentId)
-    if (!isWorkflow) afterBash($, pending, `${String(out.stdout ?? '')}\n${String(out.stderr ?? '')}`)
+    try {
+      if (pending === null || result.deny !== undefined || result.isError === true) return result
+      const out = result.result as { stdout?: unknown; stderr?: unknown; interrupted?: unknown; backgroundTaskId?: unknown }
+      // Sent to the background (run_in_background, or moved there at its
+      // timeout), the command has not ended when the call answers: whether a
+      // push went through, and what it moved, is not known, and no event tells
+      // a mod when it ends. It is not followed; follow_ci follows it when asked.
+      if (out.interrupted === true || typeof out.backgroundTaskId === 'string') return result
+      const isWorkflow = e.agentId !== undefined && !(await $.agent.list().catch(() => [])).some(a => a.id === e.agentId)
+      if (!isWorkflow) afterBash($, pending, `${String(out.stdout ?? '')}\n${String(out.stderr ?? '')}`)
+    } catch {}
     return result
   })
 

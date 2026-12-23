@@ -157,3 +157,17 @@ test('/ci-watch prints what is followed, the latest runs and the issues', () => 
     ].join('\n'),
   )
 })
+
+test('a repository is one whatever the case of its names', () => {
+  const target = { repo: GITHUB, sha: 'abc123', branch: 'feat', pr: null, run: null }
+  const list = addFollow([], target, 'git push', T0)
+  expect(addFollow(list, { ...target, repo: { forge: 'github', owner: 'Acme', name: 'Shop' } }, 'gh pr create', T0)).toHaveLength(1)
+  const azure = { forge: 'azure', org: 'acme', project: 'Shop', name: 'shop' } as const
+  const az = addFollow([], { ...target, repo: azure }, 'git push', T0)
+  expect(addFollow(az, { ...target, repo: { forge: 'azure', org: 'ACME', project: 'shop', name: 'Shop' } }, 'az repos pr create', T0)).toHaveLength(1)
+  // A run told under one case is told under the other.
+  const told = look(follow(), [run('1', 'pass', { endedAt: '2026-12-23T10:00:30Z' })])
+  const latest = told.ends.map(e => ended(told.follow, e))
+  const other = follow({ repo: { forge: 'github', owner: 'ACME', name: 'shop' } })
+  expect(look(other, [run('1', 'pass', { endedAt: '2026-12-23T10:00:30Z' })], T0 + 60_000, toldKeys(latest)).ends).toEqual([])
+})

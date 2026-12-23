@@ -149,29 +149,35 @@ function az(args: string[], dir: string | undefined): Trigger | null {
 }
 
 /** A repository's branches as `git for-each-ref --format='%(HEAD) %(objectname) %(refname)'` lists them. */
-export type Refs = { current: string | null; remotes: Map<string, string> }
+export type Refs = { current: string | null; heads: Map<string, string>; remotes: Map<string, string> }
 
 export function parseRefs(out: string): Refs {
   let current: string | null = null
+  const heads = new Map<string, string>()
   const remotes = new Map<string, string>()
   for (const line of out.split('\n')) {
     const m = /^([* ]) (\S+) (\S+)\s*$/.exec(line)
     if (m === null) continue
     const [, head, sha, ref] = m as unknown as [string, string, string, string]
-    if (head === '*' && ref.startsWith('refs/heads/')) current = ref.slice('refs/heads/'.length)
+    if (ref.startsWith('refs/heads/')) {
+      heads.set(ref.slice('refs/heads/'.length), sha)
+      if (head === '*') current = ref.slice('refs/heads/'.length)
+    }
     if (ref.startsWith('refs/remotes/')) remotes.set(ref, sha)
   }
-  return { current, remotes }
+  return { current, heads, remotes }
 }
 
 /**
  * What a push sent: the remote-tracking branches it moved, between the refs
- * read before it and after, among those it named. A push updates the
- * remote-tracking branch of what it sent; another worktree's push meanwhile
- * moves a branch this one did not name, and is left out.
+ * read just before it ran and after, among those it named. Worktrees share
+ * their remote-tracking branches, and another one's push or fetch may move
+ * them meanwhile: a push that names no branch (the current one, `--all`)
+ * counts only a branch that moved to where a local branch stands.
  */
 export function pushed(t: Trigger & { kind: 'push' }, before: Refs, after: Refs): { remote: string; branch: string; sha: string }[] {
   const named = t.branches === 'current' ? [before.current] : t.branches === 'all' ? null : t.branches.map(b => (b === 'HEAD' ? before.current : b))
+  const locals = new Set(t.branches === 'current' ? [after.heads.get(before.current ?? '')] : after.heads.values())
   const moved: { remote: string; branch: string; sha: string }[] = []
   for (const [ref, sha] of after.remotes) {
     if (before.remotes.get(ref) === sha) continue
@@ -180,6 +186,7 @@ export function pushed(t: Trigger & { kind: 'push' }, before: Refs, after: Refs)
     if (prefix === '' || !path.startsWith(prefix)) continue
     const branch = path.slice(prefix.length)
     if (branch === 'HEAD' || (named !== null && !named.includes(branch))) continue
+    if ((t.branches === 'current' || t.branches === 'all') && !locals.has(sha)) continue
     moved.push({ remote: prefix.slice(0, -1), branch, sha })
   }
   return moved

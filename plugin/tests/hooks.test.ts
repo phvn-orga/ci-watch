@@ -12,55 +12,82 @@ type Answer = { exitCode: number; stdout: string; stderr?: string } | 'missing'
 
 /**
  * Stands for the engine and the machine: a repository `/w/shop` on branch
- * `feat` whose `origin` is `remote`, `gh` and `az` answering what `world.gh`
- * and `world.az` say, and a Bash tool whose `git push` moves `origin/feat`.
+ * `feat` at SHA whose `origin` is `remote`, `gh` and `az` answering what
+ * `world.gh` and `world.az` say (after `world.slow` ms when set, then refused
+ * as a command that outran its time), a Bash tool whose `git push` moves
+ * `origin/feat` to SHA, and a main conversation whose first row is
+ * `world.head`, in session `world.session`.
  */
 const engine = (on: any, opts: { remote?: string } = {}) => {
   const clock = mock.clock(on, { now: T0 })
   const session = mock.session(on)
   const world = {
     pushed: OLD,
-    bash: { stdout: '', isError: false },
+    bash: { stdout: '', isError: false, background: false },
     gh: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
     az: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
     calls: [] as string[],
     prompts: [] as string[],
     toasts: [] as string[],
-    messages: 10,
+    remotes: { 'origin/main': OLD } as Record<string, string>,
+    heads: { feat: SHA } as Record<string, string>,
+    slow: 0,
+    session: 's1',
+    head: 'u1',
+    // Released by the test: a prompt submitted while the session is busy waits for its turn.
+    busy: null as Promise<void> | null,
   }
   const answer = (argv: string[]): Answer => {
     const [cli, ...args] = argv
     if (cli === 'gh') return world.gh(args)
     if (cli === 'az' || cli === 'az.cmd') return world.az(args)
     const line = args.join(' ')
-    if (line.startsWith('for-each-ref')) return { exitCode: 0, stdout: `* ${OLD} refs/heads/feat\n  ${world.pushed} refs/remotes/origin/feat\n  ${OLD} refs/remotes/origin/main\n` }
+    if (line.startsWith('for-each-ref')) {
+      const heads = Object.entries(world.heads).map(([b, sha]) => `${b === 'feat' ? '*' : ' '} ${sha} refs/heads/${b}`)
+      const remotes = Object.entries({ ...world.remotes, 'origin/feat': world.pushed }).map(([r, sha]) => `  ${sha} refs/remotes/${r}`)
+      return { exitCode: 0, stdout: [...heads, ...remotes].join('\n') }
+    }
     if (line === 'rev-parse --abbrev-ref @{push}') return { exitCode: 0, stdout: 'origin/feat\n' }
     if (line === 'remote get-url --push origin') return { exitCode: 0, stdout: `${opts.remote ?? 'git@github.com:acme/shop.git'}\n` }
     if (line === 'rev-parse --show-toplevel') return { exitCode: 0, stdout: `${CWD}\n` }
     if (line === 'symbolic-ref --short HEAD') return { exitCode: 0, stdout: 'feat\n' }
     return { exitCode: 128, stdout: '', stderr: 'fatal' }
   }
-  on('process.run', (_: any, e: any) => {
+  on('process.run', async (_: any, e: any) => {
     const argv = [...e.argv] as string[]
     world.calls.push(argv.join(' '))
+    if (world.slow > 0 && argv[0] !== 'git') {
+      await clock.sleep(world.slow)
+      return { deny: `${argv[0]}: timed out` }
+    }
     const a = answer(argv)
     if (a === 'missing') return { deny: `${argv[0]}: not found` }
     return { value: { exitCode: a.exitCode, stdout: a.stdout, stderr: a.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('tool.call', { tool: 'Bash' }, (_: any, e: any) => {
+  on('tool.run', { tool: 'Bash' }, (_: any, e: any) => {
+    world.calls.push('ran')
     if (world.bash.isError) return { isError: true, result: 'Exit code 1', text: 'Exit code 1' }
     if (/git push(?! --dry-run)/.test(e.command)) world.pushed = SHA
-    return { result: { stdout: world.bash.stdout, stderr: '', interrupted: false } }
+    return { result: { stdout: world.bash.stdout, stderr: '', interrupted: false, ...(world.bash.background ? { backgroundTaskId: 'b1' } : {}) } }
   })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: CWD }))
-  on('session.id', () => ({ value: 's1' }))
-  on('session.messages', () => ({ value: Array.from({ length: world.messages }, () => ({ role: 'user', content: 'x' })) }))
+  on('session.id', () => ({ value: world.session }))
+  // Read on from a row: refused once a compaction took it away.
+  on('session.messages', (_: any, e: any) => {
+    const rows = [{ role: 'user', text: 'first', toolUses: [], uuid: world.head }, { role: 'assistant', text: 'ok', toolUses: [], uuid: `${world.head}-2` }]
+    if (e.after === undefined) return { value: rows }
+    return { value: rows.some(r => r.uuid === e.after) ? rows.filter(r => r.uuid !== e.after) : { deny: `${e.after} is not in this conversation` } }
+  })
   on('agent.list', () => ({ value: [{ id: 'sub1' }] }))
   on('command.register', () => ({ value: undefined }))
   on('tool.register', () => ({ value: undefined }))
   on('ui.toast', (_: any, e: any) => (world.toasts.push(String(e.text)), { value: undefined }))
-  on('prompt.submit', (_: any, e: any) => (world.prompts.push(e.text), { text: e.text }))
+  on('prompt.submit', async (_: any, e: any) => {
+    world.prompts.push(e.text)
+    if (world.busy !== null && /^\d* ?CI pipeline/.test(e.text)) await world.busy
+    return { text: e.text }
+  })
   // What the mod wrote last, by key: the test reads its state here.
   const state: Record<string, unknown> = {}
   on('state.set', { plugin: 'ci-watch' }, (_: any, e: any, next: any) => ((state[e.key] = e.value?.value), next(e)))
@@ -254,24 +281,119 @@ test('a missing gh is said once, in a toast and in /ci-watch, and the commit is 
   expect(world.toasts[1]).toContain('gh auth login')
 })
 
-test('after a compaction the session is told again, once; a drop in its messages counts as one', async ($, on) => {
-  const { clock, world, told, follows, latest } = engine(on)
+test('after a compaction the session is told again, once, whether the engine reports it or the first message is gone', async ($, on) => {
+  const { clock, world, told } = engine(on)
   world.gh = ghWith(() => [ghRun(51, 'in_progress', '')])
   on('session.compact', (_: any, e: any) => ({ messages: e.messages }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   await start($)
   await bash($, clock, 'git push')
   await clock.advance(10_000)
   expect(told()).toBe(1)
-  // The engine reports the compaction.
+  // The engine reports the compaction, which also replaced the first message: told once.
   await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] } as any)
+  world.head = 'u-summary'
   await $.prompt.submit({ text: 'go on' } as any)
   expect(told()).toBe(2)
   await $.prompt.submit({ text: 'and on' } as any)
   expect(told()).toBe(2)
-  // No event: the main thread's messages fell.
-  world.messages = 3
-  await $.prompt.submit({ text: 'again' } as any)
+  // No event: the first message is gone all the same, seen at the end of a turn.
+  world.head = 'u-summary-2'
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 't1', reason: 'answer', category: null, explanation: null, text: 'done' } as any)
   expect(told()).toBe(3)
   await $.prompt.submit({ text: 'more' } as any)
   expect(told()).toBe(3)
+})
+
+test('another conversation, seen by its session id, starts with nothing followed and is not told again', async ($, on) => {
+  const { clock, world, told, follows } = engine(on)
+  world.gh = ghWith(() => [ghRun(51, 'in_progress', '')])
+  await start($)
+  await bash($, clock, 'git push')
+  await clock.advance(10_000)
+  expect(told()).toBe(1)
+  // A /clear: another session id, another first message.
+  world.session = 's2'
+  world.head = 'v1'
+  await $.prompt.submit({ text: 'new topic' } as any)
+  expect(follows()).toEqual([])
+  expect(told()).toBe(1)
+})
+
+test('a check under way when the conversation changes tells the new one nothing', async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  let runs = [ghRun(51, 'in_progress', '')]
+  world.gh = args => {
+    // The person clears the conversation while gh answers.
+    if (args[1] === 'list' && runs[0]?.status === 'completed') world.session = 's2'
+    return ghWith(() => runs)(args)
+  }
+  await start($)
+  await bash($, clock, 'git push')
+  await clock.advance(10_000)
+  runs = [ghRun(51, 'completed', 'failure', { updatedAt: '2026-12-23T10:05:00Z' })]
+  await clock.advance(20_000)
+  expect(world.prompts).toEqual([])
+  expect(follows()).toHaveLength(1)
+})
+
+test('a follow_ci call made while a prompt waits for the turn to end does not wait on it', async ($, on) => {
+  const { clock, world } = engine(on)
+  let runs = [ghRun(51, 'in_progress', '')]
+  world.gh = ghWith(() => runs)
+  let release = () => {}
+  world.busy = new Promise<void>(r => (release = r))
+  await start($)
+  await bash($, clock, 'git push')
+  await clock.advance(10_000)
+  runs = [ghRun(51, 'completed', 'failure', { updatedAt: '2026-12-23T10:05:00Z' })]
+  await clock.advance(20_000)
+  // The run's prompt waits for the session to be idle; the turn goes on meanwhile.
+  expect(world.prompts).toHaveLength(1)
+  const r: any = await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', run: '51' } as any)
+  expect(JSON.stringify(r)).toContain('51')
+  release()
+})
+
+test('a timeout is no missing CLI: the commit stays followed and is checked again later', async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  let runs = [ghRun(51, 'in_progress', '')]
+  world.gh = ghWith(() => runs)
+  await start($)
+  await bash($, clock, 'git push')
+  world.slow = 30_000
+  await clock.advance(10_000)
+  await clock.advance(30_000)
+  expect(world.toasts).toEqual([])
+  expect(follows()).toHaveLength(1)
+  world.slow = 0
+  runs = [ghRun(51, 'completed', 'success', { updatedAt: '2026-12-23T10:05:00Z' })]
+  await clock.advance(30_000)
+  expect(world.prompts).toHaveLength(1)
+})
+
+test('a push reads its refs once allowed to run, and with --all follows only what moved to a local branch head', async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  world.gh = ghWith(() => [])
+  world.heads = { feat: SHA, other: OLD }
+  world.remotes = { 'origin/main': OLD, 'origin/other': OLD }
+  // While the person is asked to allow the push, another worktree fetches.
+  on('tool.check', { tool: 'Bash' }, (_: any, e: any, next: any) => {
+    world.calls.push('asked')
+    world.remotes = { ...world.remotes, 'origin/other': 'fetched' }
+    return next(e)
+  })
+  await start($)
+  await bash($, clock, 'git push --all origin')
+  const reads = world.calls.filter(c => c === 'asked' || c === 'ran' || c.includes('for-each-ref'))
+  expect(reads).toEqual(['asked', expect.stringContaining('for-each-ref'), 'ran', expect.stringContaining('for-each-ref')])
+  expect(follows().map(f => [f.branch, f.sha])).toEqual([['feat', SHA]])
+})
+
+test('a push sent to the background is not followed', async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  await start($)
+  world.bash.background = true
+  await bash($, clock, 'git push')
+  expect(follows()).toEqual([])
 })

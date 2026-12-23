@@ -6,7 +6,7 @@ import type { CiFollow, CiRun, CiWatch, EndedRun } from '../types'
 import { repoName, SKEW_MS } from './forge'
 import type { Target } from './forge'
 
-export const EMPTY_WATCH: CiWatch = { isTold: false, mustTell: false, messages: null, issues: [] }
+export const EMPTY_WATCH: CiWatch = { isTold: false, mustTell: false, conversation: null, head: null, issues: [] }
 
 /** How long a commit is followed while no run of it shows up. */
 export const APPEAR_MS = 5 * 60_000
@@ -24,11 +24,17 @@ const TOLD = new Set(['pass', 'fail', 'cancelled'])
 
 export const isFinal = (r: { state: string }) => r.state !== 'queued' && r.state !== 'running'
 
+/** A repository as compared: GitHub and Azure DevOps names are the same whatever their case. */
+const repoKey = (repo: string) => repo.toLowerCase()
+
 /** One run of one repository, ended at one time: Azure DevOps reruns a build under its id. */
-const runKey = (repo: string, r: { id: string; attempt: number; endedAt: string | null }) => `${repo} ${r.id}#${r.attempt}@${r.endedAt ?? ''}`
+const runKey = (repo: string, r: { id: string; attempt: number; endedAt: string | null }) => `${repoKey(repo)} ${r.id}#${r.attempt}@${r.endedAt ?? ''}`
 
 /** The runs told, by key. */
 export const toldKeys = (latest: readonly EndedRun[]) => new Set(latest.map(e => runKey(e.repo, e)))
+
+/** One follow: a commit of a repository, or one run of it. */
+export const followKey = (f: { repo: CiFollow['repo']; sha: string; run: string | null }) => `${repoKey(repoName(f.repo))} ${f.sha.toLowerCase()} ${f.run ?? ''}`
 
 /**
  * A follow's runs as the forge gives them now, and those of them that just
@@ -71,7 +77,8 @@ export function isOver(f: CiFollow, now: number): boolean {
 
 /** Where `t` is followed already: its commit as a whole, the same run of it, or a run of the commit `t` names whole; -1 when not. */
 export function followOf(follows: readonly CiFollow[], t: Target): number {
-  return follows.findIndex(f => repoName(f.repo) === repoName(t.repo) && f.sha === t.sha && (f.run === null || f.run === t.run || t.run === null))
+  const sameCommit = (f: CiFollow) => repoKey(repoName(f.repo)) === repoKey(repoName(t.repo)) && f.sha.toLowerCase() === t.sha.toLowerCase()
+  return follows.findIndex(f => sameCommit(f) && (f.run === null || f.run === t.run || t.run === null))
 }
 
 /**
@@ -92,7 +99,7 @@ export type Stop = { repo?: string; branch?: string; pr?: number; commit?: strin
 
 /** Whether a follow is one `stop` names; an empty `stop` names them all. */
 export function isStopped(f: CiFollow, stop: Stop): boolean {
-  if (stop.repo !== undefined && repoName(f.repo).toLowerCase() !== stop.repo.toLowerCase()) return false
+  if (stop.repo !== undefined && repoKey(repoName(f.repo)) !== repoKey(stop.repo)) return false
   if (stop.branch !== undefined && f.branch !== stop.branch) return false
   if (stop.pr !== undefined && f.pr !== stop.pr) return false
   if (stop.commit !== undefined && !f.sha.startsWith(stop.commit.toLowerCase())) return false

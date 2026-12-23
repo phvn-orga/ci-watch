@@ -4,14 +4,18 @@
 // told once that it need not watch the CI itself, once a check works, and
 // again after a compaction.
 //
-// Every change to what is followed goes through `serial`: a check and a
-// follow at once would each see a run end, and tell it twice.
+// Checks and follows go through `serial`: two at once would each see a run
+// end, and tell it twice. Nothing in it waits on the session: the prompt that
+// tells a run waits for the session to be idle, so it is sent once the check
+// is done, and a tool call of the running turn never waits on it. What a check
+// writes is merged into what stands then: a follow stopped, or a conversation
+// forgotten, while it read the forges stays so.
 
 import type { EngineInterface } from 'claude-code'
 
 import type { CiFollow, CiRun, EndedRun, Repo } from '../types'
-import { isBroken, run } from './cli'
-import type { Out } from './cli'
+import { exec, run } from './cli'
+import type { Ran } from './cli'
 import {
   azBranchSha,
   azBuildTarget,
@@ -42,6 +46,7 @@ import {
   ended,
   endsMessage,
   FIRST_MS,
+  followKey,
   followOf,
   INSTRUCTION,
   isFinal,
@@ -77,9 +82,18 @@ function schedule($: $, ms: number) {
   timer?.cancel()
   timer = $.clock.after(ms, () => {
     timer = null
-    // A check that failed is tried again later: what is followed is not dropped for it.
-    void serial(() => check($)).catch(() => schedule($, LONGEST_MS))
+    void serial(() => check($)).then(
+      told => (told === null ? undefined : submit($, told)),
+      // A check that failed is tried again later: what is followed is not dropped for it.
+      () => schedule($, LONGEST_MS),
+    )
   })
+}
+
+/** Wakes the session with the runs that ended, unless the conversation changed since the check began. */
+async function submit($: $, told: { text: string; conversation: string }) {
+  if ((await $.session.id()) !== told.conversation) return
+  await $.prompt.submit({ text: told.text }).catch(() => undefined)
 }
 
 /** Stops checking: nothing is followed any more, or the conversation changed. */
@@ -89,14 +103,23 @@ export function stopChecking() {
   wait = FIRST_MS
 }
 
-/** Follows nothing any more: another conversation was bound, the runs followed were the other one's. */
-export async function forget($: $) {
-  await serial(async () => {
-    stopChecking()
-    await updateFollows($, () => [])
-    await updateLatest($, () => [])
-    await updateWatch($, w => ({ ...EMPTY_WATCH, issues: w.issues }))
-  })
+/** Follows nothing any more: `conversation` was bound, the runs followed were the other one's to hear. */
+export async function forget($: $, conversation: string) {
+  stopChecking()
+  await updateFollows($, () => [])
+  await updateLatest($, () => [])
+  await updateWatch($, w => ({ ...EMPTY_WATCH, issues: w.issues, conversation }))
+}
+
+/** The main conversation's oldest row one read gives: an anchor a compaction takes away. */
+export async function headOf($: $): Promise<string | null> {
+  const rows = await $.session.messages({ last: 4096 })
+  return Array.isArray(rows) ? (rows[0]?.uuid ?? null) : null
+}
+
+/** Whether the row `head` is gone: the engine refuses to read on from a row a compaction or a rewind took away. */
+export async function isGone($: $, head: string): Promise<boolean> {
+  return !Array.isArray(await $.session.messages({ after: head }))
 }
 
 /** Checks soon, as after a follow or a reload. */
@@ -117,20 +140,21 @@ export function tell($: $, text: string) {
 async function fetchAll($: $, list: readonly CiFollow[]): Promise<(CiRun[] | null | 'broken')[]> {
   const found: (CiRun[] | null | 'broken')[] = []
   // Azure DevOps lists a project's builds at once: one listing per project.
-  const listings = new Map<string, Out>()
+  const listings = new Map<string, Ran>()
   for (const f of list) {
     let runs: CiRun[] | null = null
+    let out: Ran
     if (f.repo.forge === 'github') {
-      const out = await run($, 'gh', ['run', 'list', '-R', ghRepo(f.repo), '--commit', f.sha, '--json', GH_RUN_FIELDS, '--limit', '50'])
-      runs = out === null ? null : ghRuns(out.stdout)
+      out = await exec($, 'gh', ['run', 'list', '-R', ghRepo(f.repo), '--commit', f.sha, '--json', GH_RUN_FIELDS, '--limit', '50'])
+      runs = 'failure' in out ? null : ghRuns(out.stdout)
       if (runs !== null && f.run !== null) runs = runs.filter(r => r.id === f.run)
     } else {
       const repo = f.repo
       const project = ['--org', azOrg(repo), '--project', repo.project]
-      const key = `${repo.org}/${repo.project}`
-      if (!listings.has(key)) listings.set(key, await run($, 'az', ['pipelines', 'runs', 'list', ...project, '--top', '50', '--query-order', 'QueueTimeDesc', '-o', 'json']))
-      const out = listings.get(key) ?? null
-      runs = out === null ? null : azRuns(out.stdout, f)
+      const key = `${repo.org}/${repo.project}`.toLowerCase()
+      out = listings.get(key) ?? (await exec($, 'az', ['pipelines', 'runs', 'list', ...project, '--top', '50', '--query-order', 'QueueTimeDesc', '-o', 'json']))
+      listings.set(key, out)
+      runs = 'failure' in out ? null : azRuns(out.stdout, f)
       // A build under way that left the listing, or the one run followed, is read by its id.
       const missing = runs === null ? [] : [...f.runs.filter(r => !isFinal(r)).map(r => r.id), ...(f.run === null ? [] : [f.run])].filter(id => !runs?.some(r => r.id === id))
       for (const id of new Set(missing)) {
@@ -139,8 +163,7 @@ async function fetchAll($: $, list: readonly CiFollow[]): Promise<(CiRun[] | nul
         if (one !== null) runs?.push(one)
       }
     }
-    const issues = runs === null ? (await readWatch($)).issues : []
-    found.push(runs === null && isBroken(issues, f.repo.forge === 'github' ? 'gh' : 'az') ? 'broken' : runs)
+    found.push('failure' in out && out.failure === 'broken' ? 'broken' : runs)
   }
   return found
 }
@@ -157,45 +180,68 @@ async function failedJobs($: $, f: CiFollow, r: CiRun) {
 }
 
 /**
- * One check: reads the runs of every follow, tells the runs that ended, and
- * lets go of the follows that are over. Runs inside `serial`.
+ * One check: reads the runs of every follow, records the runs that ended,
+ * and lets go of the follows that are over. Runs inside `serial`; answers the
+ * prompt to send once out of it, with the conversation it is for.
  */
-async function check($: $) {
+async function check($: $): Promise<{ text: string; conversation: string } | null> {
+  const conversation = await $.session.id()
   const list = await readFollows($)
-  if (list.length === 0) return stopChecking()
+  if (list.length === 0) {
+    stopChecking()
+    return null
+  }
   const fetched = await fetchAll($, list)
   const now = await $.clock.now()
   const told = toldKeys(await readLatest($))
-  const kept: CiFollow[] = []
-  const ends: EndedRun[] = []
+  // Each follow read, by key: its new value, or null when it is over.
+  const done = new Map<string, CiFollow | null>()
+  const ends: { key: string; run: EndedRun }[] = []
   let isChanged = false
   let isWorking = false
   for (const [i, f] of list.entries()) {
     const runs = fetched[i]
-    if (runs === 'broken') continue
-    if (runs === null || runs === undefined) {
-      if (!isOver(f, now)) kept.push(f)
-      continue
+    const key = followKey(f)
+    if (runs === 'broken') done.set(key, null)
+    else if (runs === null || runs === undefined) done.set(key, isOver(f, now) ? null : f)
+    else {
+      isWorking = true
+      const r = noticeRuns(f, runs, now, told)
+      if (r.follow.changedAt === now) isChanged = true
+      for (const one of r.ends) ends.push({ key, run: ended(r.follow, one, one.state === 'pass' ? undefined : await failedJobs($, r.follow, one)) })
+      done.set(key, isOver(r.follow, now) ? null : r.follow)
     }
-    isWorking = true
-    const r = noticeRuns(f, runs, now, told)
-    if (r.follow.changedAt === now) isChanged = true
-    for (const one of r.ends) ends.push(ended(r.follow, one, one.state === 'pass' ? undefined : await failedJobs($, r.follow, one)))
-    if (!isOver(r.follow, now)) kept.push(r.follow)
   }
-  await updateFollows($, () => kept)
-  if (ends.length > 0) await updateLatest($, l => keepLatest(l, ends))
-  if (isWorking && !(await readWatch($)).isTold) await tellInstruction($)
-  if (ends.length > 0) await $.prompt.submit({ text: endsMessage(ends) }).catch(() => undefined)
-  if (kept.length === 0) return stopChecking()
-  wait = isChanged ? FIRST_MS : Math.min(wait * 2, LONGEST_MS)
-  schedule($, wait)
+  let present = new Set<string>()
+  let left = 0
+  await updateFollows($, current => {
+    present = new Set(current.map(followKey))
+    const next = current.flatMap(f => {
+      const d = done.get(followKey(f))
+      return d === undefined ? [f] : d === null ? [] : [d]
+    })
+    left = next.length
+    return next
+  })
+  // A follow stopped or forgotten meanwhile tells nothing.
+  const toTell = ends.filter(e => present.has(e.key)).map(e => e.run)
+  if (toTell.length > 0) await updateLatest($, l => keepLatest(l, toTell))
+  if (isWorking && present.size > 0 && !(await readWatch($)).isTold) await tellInstruction($)
+  if (left === 0) stopChecking()
+  else {
+    wait = isChanged ? FIRST_MS : Math.min(wait * 2, LONGEST_MS)
+    schedule($, wait)
+  }
+  return toTell.length === 0 ? null : { text: endsMessage(toTell), conversation }
 }
 
 /** Tells the session the mod follows its CI, unless the engine refuses the row: the next check tries again. */
 async function tellInstruction($: $) {
   const r = await tell($, INSTRUCTION).catch(() => ({ deny: 'failed' }))
-  if (r.deny === undefined) await updateWatch($, w => ({ ...w, isTold: true, mustTell: false }))
+  if (r.deny !== undefined) return
+  const head = await headOf($).catch(() => null)
+  const conversation = await $.session.id()
+  await updateWatch($, w => ({ ...w, isTold: true, mustTell: false, head, conversation }))
 }
 
 /** Follows each target, and checks soon. */
@@ -317,11 +363,18 @@ async function ghRunOf($: $, id: string, repo: string | null, dir: string | unde
   return target === null ? [] : [target]
 }
 
-/** After a Bash call that succeeded: follows what its triggers concern. Never throws. */
+/**
+ * After a Bash call that succeeded: follows what its triggers concern, found
+ * out of `serial`, which they would hold up (a completion read again later).
+ * Never throws.
+ */
 export function afterBash($: $, pending: Pending, output: string) {
-  void serial(async () => {
-    for (const t of pending.triggers) await followAll($, await targetsOf($, t, pending, output).catch(() => []), commandOf(t))
-  }).catch(() => undefined)
+  void (async () => {
+    for (const t of pending.triggers) {
+      const targets = await targetsOf($, t, pending, output).catch(() => [])
+      await serial(() => followAll($, targets, commandOf(t)))
+    }
+  })().catch(() => undefined)
 }
 
 // ---------------------------------------------------------------------------
@@ -392,16 +445,16 @@ export async function followCi($: $, input: FollowInput, cwd: string): Promise<s
     if (input.pr !== undefined) stop.pr = input.pr
     if (input.commit !== undefined) stop.commit = input.commit
     if (input.run !== undefined) stop.run = input.run
-    return serial(async () => {
-      let n = 0
-      await updateFollows($, list => {
-        const left = list.filter(f => !isStopped(f, stop))
-        n = list.length - left.length
-        return left
-      })
-      if ((await readFollows($)).length === 0) stopChecking()
-      return n === 0 ? 'Nothing followed matches.' : `Stopped following ${n === 1 ? 'one commit' : `${n} commits`}.`
+    let n = 0
+    let left = 0
+    await updateFollows($, list => {
+      const kept = list.filter(f => !isStopped(f, stop))
+      n = list.length - kept.length
+      left = kept.length
+      return kept
     })
+    if (left === 0) stopChecking()
+    return n === 0 ? 'Nothing followed matches.' : `Stopped following ${n === 1 ? 'one commit' : `${n} commits`}.`
   }
   const where = await repoOf($, input.repo, cwd)
   if (where === null) return `No GitHub or Azure DevOps repository found for ${input.repo ?? cwd}.`
