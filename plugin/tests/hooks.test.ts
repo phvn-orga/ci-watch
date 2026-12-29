@@ -21,11 +21,16 @@ type Answer = { exitCode: number; stdout: string; stderr?: string } | 'missing'
 const engine = (on: any, opts: { remote?: string } = {}) => {
   const clock = mock.clock(on, { now: T0 })
   const session = mock.session(on)
+  // A row for a subagent whose loop has ended is refused.
+  on('session.append', { door: 'note' }, (_: any, e: any, next: any) => (e.agentId !== undefined && world.ended.includes(e.agentId) ? { deny: `${e.agentId} names no running loop` } : next(e)))
   const world = {
+    ended: [] as string[],
     pushed: OLD,
     bash: { stdout: '', isError: false, background: false },
     gh: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
     az: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
+    // `github-work` is an alias of github.com in the SSH config; any other host is its own.
+    ssh: (args: string[]): Answer => ({ exitCode: 0, stdout: `host x\nuser git\nhostname ${args.at(-1)?.replace(/^.*@/, '').replace('github-work', 'github.com')}\nport 22\n` }),
     calls: [] as string[],
     prompts: [] as string[],
     toasts: [] as string[],
@@ -37,10 +42,11 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
     // Released by the test: a prompt submitted while the session is busy waits for its turn.
     busy: null as Promise<void> | null,
   }
-  const answer = (argv: string[]): Answer => {
+  const answer = (argv: string[], cwd: string): Answer => {
     const [cli, ...args] = argv
     if (cli === 'gh') return world.gh(args)
     if (cli === 'az' || cli === 'az.cmd') return world.az(args)
+    if (cli === 'ssh') return world.ssh(args)
     const line = args.join(' ')
     if (line.startsWith('for-each-ref')) {
       const heads = Object.entries(world.heads).map(([b, sha]) => `${b === 'feat' ? '*' : ' '} ${sha} refs/heads/${b}`)
@@ -49,7 +55,7 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
     }
     if (line === 'rev-parse --abbrev-ref @{push}') return { exitCode: 0, stdout: 'origin/feat\n' }
     if (line === 'remote get-url --push origin') return { exitCode: 0, stdout: `${opts.remote ?? 'git@github.com:acme/shop.git'}\n` }
-    if (line === 'rev-parse --show-toplevel') return { exitCode: 0, stdout: `${CWD}\n` }
+    if (line === 'rev-parse --show-toplevel' && cwd === CWD) return { exitCode: 0, stdout: `${CWD}\n` }
     if (line === 'symbolic-ref --short HEAD') return { exitCode: 0, stdout: 'feat\n' }
     return { exitCode: 128, stdout: '', stderr: 'fatal' }
   }
@@ -60,7 +66,7 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
       await clock.sleep(world.slow)
       return { deny: `${argv[0]}: timed out` }
     }
-    const a = answer(argv)
+    const a = answer(argv, e.init?.cwd ?? CWD)
     if (a === 'missing') return { deny: `${argv[0]}: not found` }
     return { value: { exitCode: a.exitCode, stdout: a.stdout, stderr: a.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -92,9 +98,10 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
   const state: Record<string, unknown> = {}
   on('state.set', { plugin: 'ci-watch' }, (_: any, e: any, next: any) => ((state[e.key] = e.value?.value), next(e)))
   const told = () => session.appended().filter((r: any) => r.message.content[0]?.text === INSTRUCTION).length
+  const rows = () => session.appended().map((r: any) => ({ text: String(r.message.content[0]?.text), agentId: r.agentId }))
   const follows = () => (state.follows ?? []) as CiFollow[]
   const latest = () => (state.latest ?? []) as EndedRun[]
-  return { clock, world, told, follows, latest }
+  return { clock, world, told, rows, follows, latest }
 }
 
 const start = ($: any) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
@@ -166,6 +173,60 @@ test('a push that failed, or sent nothing, follows nothing', async ($, on) => {
   expect(follows()).toEqual([])
 })
 
+test('a push through an SSH host alias is followed', async ($, on) => {
+  const { clock, world, follows } = engine(on, { remote: 'git@github-work:acme/shop.git' })
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'git push')
+  expect(world.calls).toContain('ssh -G -- git@github-work')
+  expect(follows()).toMatchObject([{ repo: { forge: 'github', owner: 'acme', name: 'shop' }, sha: SHA, branch: 'feat', by: 'git push' }])
+  expect(world.toasts).toEqual([])
+})
+
+test('a push to a remote that is not recognised is told to the session with its result, to the person once', async ($, on) => {
+  const opts = { remote: 'https://me:secret@gitlab.com/acme/shop.git' }
+  const { clock, world, rows, follows } = engine(on, opts)
+  world.gh = ghWith(() => [])
+  await start($)
+  // What was told by the time the push answered: the session reads it before it goes on.
+  const push = async (agentId?: string) => {
+    const before = rows().length
+    world.pushed = OLD
+    await $.tool.call({ tool: 'Bash', command: 'git push', ...(agentId ? { agentId } : {}) })
+    const told = rows().slice(before)
+    await clock.settle()
+    return told
+  }
+  const issue = 'Pushes to origin from /w/shop are not followed: https://gitlab.com/acme/shop.git is not recognised as a GitHub or Azure DevOps repository.'
+  expect(await push()).toMatchObject([{ text: expect.stringContaining(issue) }])
+  expect(await push('sub1')).toMatchObject([{ text: expect.stringContaining(issue), agentId: 'sub1' }])
+  expect(follows()).toEqual([])
+  expect(world.toasts).toEqual([`ci-watch: ${issue}`])
+  const said = async () => JSON.stringify(await $.command.run({ command: 'ci-watch' } as any))
+  expect(await said()).toContain(issue)
+
+  // An alias ssh does not resolve is not recognised either.
+  opts.remote = 'git@github-work:acme/shop.git'
+  const { ssh } = world
+  world.ssh = () => 'missing'
+  expect(await push()).toMatchObject([{ text: expect.stringContaining('git@github-work:acme/shop.git is not recognised') }])
+
+  // Once it is, nothing is left to say.
+  world.ssh = ssh
+  expect(await push()).toEqual([])
+  expect(follows()).toHaveLength(1)
+  expect(await said()).not.toContain('not recognised')
+})
+
+test('follow_ci finds the repository through an SSH host alias, of the folder or of a URL', async ($, on) => {
+  const { world, follows } = engine(on, { remote: 'git@github-work:acme/shop.git' })
+  world.gh = ghWith(() => [ghRun(51, 'in_progress', '')])
+  await start($)
+  await $.tool.call({ tool: 'mcp__ci-watch__follow_ci' } as any)
+  await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'ssh://git@github-work/acme/cart.git', branch: 'main' } as any)
+  expect(follows()).toMatchObject([{ repo: { owner: 'acme', name: 'shop' } }, { repo: { owner: 'acme', name: 'cart' } }])
+})
+
 test("a subagent's push is followed; a workflow agent's is the workflow's", async ($, on) => {
   const { clock, world, follows, latest } = engine(on)
   world.gh = ghWith(() => [])
@@ -198,6 +259,90 @@ test('gh run rerun follows that run alone', async ($, on) => {
   expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
   await clock.advance(10_000)
   expect((follows())[0]?.runs.map(r => r.id)).toEqual(['51'])
+})
+
+/** gh whose runs last started as `starts` says, given how many times it was read since the command ran. */
+const ghStarting = (world: { calls: string[] }, starts: (reads: number) => Record<number, string>) => (args: string[]): Answer => {
+  if (!args.includes('databaseId,startedAt')) return ghWith(() => [])(args)
+  const ran = world.calls.indexOf('ran')
+  const reads = ran === -1 ? 0 : world.calls.slice(ran).filter(c => c.includes('databaseId,startedAt')).length
+  return { exitCode: 0, stdout: JSON.stringify(Object.entries(starts(reads)).map(([id, startedAt]) => ({ databaseId: Number(id), startedAt }))) }
+}
+
+test('gh run rerun of a run named by a variable follows the run it started again', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  // A run started again keeps its id and starts anew, here seen at the second read alone.
+  world.gh = ghStarting(world, reads => ({ 60: '09:50', 51: reads < 2 ? '09:00' : '10:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run" --failed')
+  await clock.advance(3000)
+  expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
+  expect(rows()).toEqual([])
+})
+
+test('when several runs started again during a rerun by variable, the session is told and none is followed', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  // The second run shows at the second read only: the first read is not enough to tell.
+  world.gh = ghStarting(world, reads => ({ 60: reads < 2 ? '09:50' : '10:00', 51: reads < 1 ? '09:00' : '10:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run"')
+  await clock.advance(3000)
+  expect(follows()).toEqual([])
+  expect(rows()).toMatchObject([{ text: expect.stringMatching(/51.*60.*follow_ci with `run`|60.*51.*follow_ci with `run`/) }])
+})
+
+test('gh run rerun --job follows the run of that job, whatever else started again', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  world.gh = ghStarting(world, reads => ({ 60: reads < 1 ? '09:50' : '10:00', 51: reads < 1 ? '09:00' : '10:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun --job 3 -R acme/shop')
+  await clock.advance(3000)
+  expect(world.calls).toContain('gh run view --job 3 -R acme/shop --json databaseId,headSha,headBranch,url')
+  expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
+  expect(rows()).toEqual([])
+})
+
+test('gh run rerun of a run that is not found is told to who ran it, without saying that a run started', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'gh run rerun "$run" || true', 'sub1')
+  await clock.advance(3000)
+  expect(follows()).toEqual([])
+  expect(rows()).toMatchObject([{ text: expect.stringMatching(/^If `gh run rerun` started a run again.*follow_ci with `run`/), agentId: 'sub1' }])
+})
+
+test('what a subagent that ended can no longer read is told to the main conversation', async ($, on) => {
+  const { clock, world, rows } = engine(on)
+  world.gh = ghStarting(world, () => ({ 51: '09:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run"', 'sub1')
+  world.ended = ['sub1']
+  await clock.advance(3000)
+  const told = rows().filter(r => r.agentId === undefined)
+  expect(told).toMatchObject([{ text: expect.stringContaining('follow_ci with `run`') }])
+  expect(told[0]?.text).toContain('subagent')
+})
+
+test("a run cancelled by GitHub's 6 h limit is told, and so is the rerun that follows it", async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  const HOUR = 3600_000
+  let runs = [ghRun(51, 'in_progress', '')]
+  world.gh = ghWith(() => runs)
+  await start($)
+  await bash($, clock, 'git push')
+  await clock.advance(6 * HOUR + 60_000)
+  runs = [ghRun(51, 'completed', 'cancelled', { updatedAt: '2026-12-23T16:01:00Z' })]
+  await clock.advance(2 * 60_000)
+  expect(world.prompts.map(p => p.split('\n')[0])).toEqual(['CI pipeline cancelled.'])
+  runs = [ghRun(51, 'in_progress', '', { attempt: 2 })]
+  await bash($, clock, 'gh run rerun 51')
+  await clock.advance(6 * HOUR + 60_000)
+  runs = [ghRun(51, 'completed', 'cancelled', { attempt: 2, updatedAt: '2026-12-23T22:04:00Z' })]
+  await clock.advance(2 * 60_000)
+  expect(world.prompts).toHaveLength(2)
+  await clock.advance(10 * 60_000)
+  expect(follows()).toEqual([])
 })
 
 test('Azure DevOps: a push follows its commit and the builds of its PR', async ($, on) => {
@@ -257,6 +402,18 @@ test('follow_ci on a commit whose runs all ended follows nothing', async ($, on)
   const r: any = await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'acme/shop', commit: SHA } as any)
   expect(JSON.stringify(r)).toContain('All the runs of this commit have ended')
   expect(follows()).toEqual([])
+})
+
+test('follow_ci says why the runs could not be read, not which pushes are not followed', async ($, on) => {
+  const { clock, world } = engine(on, { remote: 'https://gitlab.com/acme/shop.git' })
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'git push')
+  const ask = async () => JSON.stringify(await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'acme/shop', commit: SHA } as any))
+  world.gh = () => ({ exitCode: 4, stdout: '', stderr: 'gh auth login' })
+  const said = await ask()
+  expect(said).toContain('could not be read. gh is not signed in')
+  expect(said).not.toContain('are not followed')
 })
 
 test('a missing gh is said once, in a toast and in /ci-watch, and the commit is let go', async ($, on) => {

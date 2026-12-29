@@ -147,7 +147,7 @@ export const register: Register = on => {
       // a mod when it ends. It is not followed; follow_ci follows it when asked.
       if (out.interrupted === true || typeof out.backgroundTaskId === 'string') return result
       const isWorkflow = e.agentId !== undefined && !(await $.agent.list().catch(() => [])).some(a => a.id === e.agentId)
-      if (!isWorkflow) afterBash($, pending, `${String(out.stdout ?? '')}\n${String(out.stderr ?? '')}`)
+      if (!isWorkflow) await afterBash($, pending, `${String(out.stdout ?? '')}\n${String(out.stderr ?? '')}`, e.agentId)
     } catch {}
     return result
   })

@@ -37,12 +37,20 @@ const ISSUES: Record<Cli, { missing: string; signedOut: string }> = {
 }
 const AZ_DEVOPS = 'az has no azure-devops extension (`az extension add --name azure-devops`): ci-watch cannot follow Azure DevOps runs.'
 
+/** Whether `issue` is a forge's CLI that does not work. */
+export const isCliIssue = (issue: string) => [...Object.values(ISSUES).flatMap(i => [i.missing, i.signedOut]), AZ_DEVOPS].includes(issue)
+
 /** Records `issue` of `cli` (null: it worked), and toasts an issue new to the list. */
 async function noteIssue($: $, cli: Cli, issue: string | null) {
-  let isNew = false
   const own = new Set([ISSUES[cli].missing, ISSUES[cli].signedOut, ...(cli === 'az' ? [AZ_DEVOPS] : [])])
+  await replaceIssue($, i => own.has(i), issue)
+}
+
+/** Puts `issue` in place of those `isOwn` tells (null: none is left), and toasts it when new to the list. */
+export async function replaceIssue($: $, isOwn: (issue: string) => boolean, issue: string | null) {
+  let isNew = false
   await updateWatch($, w => {
-    const others = w.issues.filter(i => !own.has(i))
+    const others = w.issues.filter(i => !isOwn(i))
     isNew = issue !== null && !w.issues.includes(issue)
     const issues = issue === null ? others : [...others, issue]
     return issues.length === w.issues.length && issues.every((x, i) => x === w.issues[i]) ? w : { ...w, issues }
@@ -62,6 +70,12 @@ async function attempt($: $, argv: readonly string[], init: { timeoutMs: number;
     // its time: only the time tells them apart.
     return (await $.clock.now()) - at >= init.timeoutMs - 1000 ? 'timeout' : 'unstarted'
   }
+}
+
+/** The real host of an SSH destination, an alias of the SSH config resolved; null when `ssh` did not say. */
+export async function sshHost($: $, destination: string): Promise<string | null> {
+  const r = await attempt($, ['ssh', '-G', '--', destination], { timeoutMs: 10_000 })
+  return typeof r === 'string' || r.exitCode !== 0 ? null : (/^hostname (\S+)/m.exec(r.stdout)?.[1] ?? null)
 }
 
 /**

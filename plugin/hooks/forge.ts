@@ -39,11 +39,12 @@ function decode(segment: string): string {
  * The repository a remote URL points to: GitHub's (`https://github.com/o/r`,
  * `git@github.com:o/r.git`) or Azure DevOps's (`https://[user@]dev.azure.com/
  * org/project/_git/repo`, `git@ssh.dev.azure.com:v3/org/project/repo` and the
- * older `visualstudio.com` forms); null for any other host, or an SSH alias.
+ * older `visualstudio.com` forms); null for any other host. An SSH alias is
+ * one: `sshRemote` reads it, for its host to be resolved.
  */
 export function repoOfRemote(remote: string): Repo | null {
   const url = remote.trim()
-  const github = /^(?:https?:\/\/(?:[^@/]+@)?|ssh:\/\/[^@/]+@|[^@/]+@)github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url)
+  const github = /^(?:https?:\/\/(?:[^@/]+@)?|ssh:\/\/[^@/]+@|[^@/]+@)(?:ssh\.)?github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url)
   if (github !== null) return { forge: 'github', owner: github[1] as string, name: github[2] as string }
   const ssh = /^(?:ssh:\/\/)?[^@/]+@(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com)[:/]v3\/([^/]+)\/([^/]+)\/([^/]+?)\/?$/i.exec(url)
   if (ssh !== null) return { forge: 'azure', org: decode(ssh[1] as string), project: decode(ssh[2] as string), name: decode(ssh[3] as string) }
@@ -67,6 +68,20 @@ export function repoOfRemote(remote: string): Repo | null {
   if (segments.length === 2 && a === '_git') return { forge: 'azure', org: decode(org), project: decode(b as string), name: decode(b as string) }
   return null
 }
+
+/**
+ * An SSH remote, `[user@]host:path` or `ssh://[user@]host[:port]/path`: its
+ * destination as `ssh` takes it, and its path there. Null for any other URL
+ * and for a local path, `C:/x` included.
+ */
+export function sshRemote(remote: string): { destination: string; path: string } | null {
+  const url = remote.trim()
+  const m = /^ssh:\/\/([^/:]+)(?::\d+)?\/(.+)$/i.exec(url) ?? /^(?![A-Za-z]:)((?:[^@/:]+@)?[^@/:]+):(?!\/\/)\/?(.+)$/.exec(url)
+  return m === null ? null : { destination: m[1] as string, path: m[2] as string }
+}
+
+/** A remote URL as it may be shown: without the credentials it may hold. */
+export const shownRemote = (remote: string) => remote.trim().replace(/^(\w+:\/\/)[^/]*@/, '$1')
 
 /** A GitHub repository as `gh -R` or a page names it: `owner/name`, `github.com/owner/name`, its URL. */
 export function githubRepo(value: string): (Repo & { forge: 'github' }) | null {
@@ -141,6 +156,12 @@ export function ghRuns(out: string): CiRun[] | null {
   const list = parsed(out)
   if (!Array.isArray(list)) return null
   return list.filter(r => !(isObject(r) && r.event === 'schedule')).flatMap(r => ghRun(r) ?? [])
+}
+
+/** When each run last started, by id, from `gh run list --json databaseId,startedAt`: a rerun keeps the id and starts anew. */
+export function ghStarts(out: string): Map<string, string> {
+  const list = parsed(out)
+  return new Map((Array.isArray(list) ? list : []).filter(isObject).map(r => [String(r.databaseId), String(r.startedAt)]))
 }
 
 /** The jobs that failed or were cancelled, from `gh run view --json jobs`. */
