@@ -31,6 +31,7 @@ import {
   ghRepo,
   ghRuns,
   ghRunTarget,
+  ghStarts,
   githubRepo,
   parsed,
   printedPage,
@@ -284,13 +285,23 @@ async function azActivePr($: $, repo: Repo & { forge: 'azure' }, branch: string)
   return out === null ? null : (azFirstPr(out.stdout)?.id ?? null)
 }
 
-/** What a Bash call that triggers runs needs from before it ran: its triggers, and the branches a push may move. */
-export type Pending = { triggers: Trigger[]; refs: Map<string, Refs> }
+/**
+ * What a Bash call that triggers runs needs from before it ran: its triggers,
+ * the branches a push may move, by folder, and when the runs last started for
+ * a rerun whose run the command line does not say.
+ */
+export type Pending = { triggers: Trigger[]; refs: Map<string, Refs>; starts: Map<Trigger, Map<string, string>> }
 
 /** The branches each folder a push runs in has, before the push. */
 async function readRefs($: $, dir: string): Promise<Refs | null> {
   const out = await run($, 'git', ['for-each-ref', '--format=%(HEAD) %(objectname) %(refname)', 'refs/heads/', 'refs/remotes/'], dir)
   return out === null ? null : parseRefs(out.stdout)
+}
+
+/** When the latest runs of the repository a rerun names last started, by id. */
+async function readStarts($: $, t: Rerun): Promise<Map<string, string>> {
+  const out = await run($, 'gh', ['run', 'list', ...(t.repo ? ['-R', t.repo] : []), '--json', 'databaseId,startedAt', '--limit', '100'], t.dir)
+  return ghStarts(out?.stdout ?? '')
 }
 
 /** A command's triggers, read before it runs; null when it has none. Never throws. */
@@ -299,18 +310,21 @@ export async function beforeBash($: $, command: string, cwd: string): Promise<Pe
     const triggers = triggersOf(command, cwd)
     if (triggers.length === 0) return null
     const refs = new Map<string, Refs>()
+    const starts: Pending['starts'] = new Map()
     for (const t of triggers) {
+      if (t.kind === 'gh-rerun' && t.run === null) starts.set(t, await readStarts($, t))
       if (t.kind !== 'push' || t.dir === undefined || refs.has(t.dir)) continue
       const before = await readRefs($, t.dir)
       if (before !== null) refs.set(t.dir, before)
     }
-    return { triggers, refs }
+    return { triggers, refs, starts }
   } catch {
     return null
   }
 }
 
 type Push = Trigger & { kind: 'push' }
+type Rerun = Trigger & { kind: 'gh-rerun' }
 
 /** What a push sent, once it succeeded: the commits to follow, and in words the remotes not recognised, whose commits are not. */
 async function sentBy($: $, t: Push, pending: Pending): Promise<{ targets: Target[]; ignored: string[] }> {
@@ -334,7 +348,7 @@ async function sentBy($: $, t: Push, pending: Pending): Promise<{ targets: Targe
 }
 
 /** What a trigger other than a push concerns, once the command succeeded: the commits to follow. */
-async function targetsOf($: $, t: Exclude<Trigger, Push>, output: string): Promise<Target[]> {
+async function targetsOf($: $, t: Exclude<Trigger, Push>, pending: Pending, output: string): Promise<Target[]> {
   switch (t.kind) {
     case 'gh-pr': {
       const said = printedPr(output)
@@ -354,8 +368,10 @@ async function targetsOf($: $, t: Exclude<Trigger, Push>, output: string): Promi
       const page = printedPage(output, 'actions/runs')
       return page === null ? [] : ghRunOf($, page.id, ghRepo(page.repo), t.dir)
     }
-    case 'gh-rerun':
-      return ghRunOf($, t.run, t.repo, t.dir)
+    case 'gh-rerun': {
+      const ids = t.run === null ? await startedAgain($, t, pending.starts.get(t) ?? new Map()) : [t.run]
+      return (await Promise.all(ids.map(id => ghRunOf($, id, t.repo, t.dir)))).flat()
+    }
     case 'az-run': {
       const target = azBuildTarget(output)
       return target === null ? [] : [target]
@@ -376,6 +392,19 @@ async function targetsOf($: $, t: Exclude<Trigger, Push>, output: string): Promi
       return pr?.isCompleted && pr.mergeSha ? [{ repo: pr.repo, sha: pr.mergeSha, branch: pr.target, pr: pr.id, run: null }] : []
     }
   }
+}
+
+/**
+ * The runs started again since `before`: `gh run rerun` prints nothing out of a
+ * terminal, so the runs say it. Read once more a little later when none shows yet.
+ */
+async function startedAgain($: $, t: Rerun, before: Map<string, string>): Promise<string[]> {
+  if (before.size === 0) return []
+  const moved = async () => [...(await readStarts($, t))].filter(([id, at]) => before.has(id) && before.get(id) !== at).map(([id]) => id)
+  const ids = await moved()
+  if (ids.length > 0) return ids
+  await $.clock.sleep(3000)
+  return moved()
 }
 
 async function ghRunOf($: $, id: string, repo: string | null, dir: string | undefined): Promise<Target[]> {
@@ -406,8 +435,11 @@ export async function afterBash($: $, pending: Pending, output: string, agentId?
   }
   void (async () => {
     for (const t of pending.triggers) {
-      const found = t.kind === 'push' ? Promise.all((pushes.get(t) ?? []).map(p => withPr($, p))) : targetsOf($, t, output)
+      const found = t.kind === 'push' ? Promise.all((pushes.get(t) ?? []).map(p => withPr($, p))) : targetsOf($, t, pending, output)
       const targets = await found.catch(() => [])
+      if (t.kind === 'gh-rerun' && targets.length === 0) {
+        await tell($, 'The run `gh run rerun` started again was not found: no prompt will say how it ends. Use follow_ci with `run` to follow it.', agentId).catch(() => undefined)
+      }
       await serial(() => followAll($, targets, commandOf(t)))
     }
   })().catch(() => undefined)

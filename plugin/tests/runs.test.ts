@@ -111,6 +111,8 @@ test('a follow is over once its runs ended a while ago, none showed up in time, 
   expect(isOver(done, T0 + 60_000 + SETTLE_MS)).toBe(true)
   expect(isOver(follow({ runs: [run('1', 'running')] }), T0 + MAX_MS - 1)).toBe(false)
   expect(isOver(follow({ runs: [run('1', 'running')] }), T0 + MAX_MS)).toBe(true)
+  // The time counts from the last change: a run that goes on changing is not let go.
+  expect(isOver(follow({ runs: [run('1', 'running')], changedAt: T0 + 1 }), T0 + MAX_MS)).toBe(false)
 })
 
 test('a commit is followed once: a run of it adds nothing, the whole commit widens a run', () => {
@@ -119,7 +121,7 @@ test('a commit is followed once: a run of it adds nothing, the whole commit wide
   expect(list).toHaveLength(1)
   expect(list[0]).toMatchObject({ by: 'git push', since: T0, changedAt: T0, runs: [] })
   // The PR learnt later is kept.
-  expect(addFollow(list, { ...target, pr: 7 }, 'gh pr create', T0 + 1)).toEqual([{ ...(list[0] as CiFollow), pr: 7 }])
+  expect(addFollow(list, { ...target, pr: 7 }, 'gh pr create', T0 + 1)).toEqual([{ ...(list[0] as CiFollow), pr: 7, changedAt: T0 + 1 }])
   expect(addFollow(list, { ...target, run: '51' }, 'gh run rerun', T0 + 1)).toHaveLength(1)
   const runOnly = addFollow([], { ...target, run: '51' }, 'gh run rerun', T0)
   expect(addFollow(runOnly, { ...target, run: '52' }, 'gh run rerun', T0)).toHaveLength(2)

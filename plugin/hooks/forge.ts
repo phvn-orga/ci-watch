@@ -158,6 +158,12 @@ export function ghRuns(out: string): CiRun[] | null {
   return list.filter(r => !(isObject(r) && r.event === 'schedule')).flatMap(r => ghRun(r) ?? [])
 }
 
+/** When each run last started, by id, from `gh run list --json databaseId,startedAt`: a rerun keeps the id and starts anew. */
+export function ghStarts(out: string): Map<string, string> {
+  const list = parsed(out)
+  return new Map((Array.isArray(list) ? list : []).filter(isObject).map(r => [String(r.databaseId), String(r.startedAt)]))
+}
+
 /** The jobs that failed or were cancelled, from `gh run view --json jobs`. */
 export function ghFailedJobs(out: string): { name: string; url: string | null }[] {
   const view = parsed(out)

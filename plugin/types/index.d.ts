@@ -34,7 +34,7 @@ export type CiFollow = {
   run: string | null
   /** What started the following: the command run, or `follow_ci`. */
   by: string
-  /** When the following started, and when its runs last changed, in ms since the epoch. */
+  /** When the following started, and when its runs last changed or it was last triggered again, in ms since the epoch. */
   since: number
   changedAt: number
   runs: CiRun[]

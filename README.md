@@ -13,7 +13,7 @@ A session is told only of the runs it triggered:
 
 A remote that goes through an SSH host alias (`git@github-work:owner/name.git`) is recognised by its real host, as `ssh -G` gives it. A push to a remote on neither forge is not followed: the session is told so each time, you see it once in a toast, and `/ci-watch` keeps saying it.
 
-Two sessions on one worktree never handle the same failure. The forges are queried through `gh` and `az`, only while a followed run is under way: the first check comes 10 s after the trigger, then the delay doubles up to 2 min between checks, and a following is dropped after 6 h.
+Two sessions on one worktree never handle the same failure. The forges are queried through `gh` and `az`, only while a followed run is under way: the first check comes 10 s after the trigger, then the delay doubles up to 2 min between checks, and a following is dropped once nothing has changed for 24 h.
 
 ## Install
 
@@ -69,11 +69,11 @@ Not followed, by design or limit. Use `follow_ci` for them:
 - Auto-merge and merge-queue merges.
 - A command sent to the background (`run_in_background`): whether it went through is not known when the call answers.
 - `gh workflow run` when it prints no run URL.
+- `gh run rerun` of a run the command line does not name by its id (a variable, `--job`), when that run is not among the repository's 100 latest. The session is told so.
 - A push to a URL, and tag-only pushes.
 
 Not verified:
 
 - Azure DevOps has never run against a real project: `az` output shapes come from its documentation, and the Windows `az.cmd` fallback is untested.
-- A live CI run end to end.
 
 Windows runs in the CI matrix.

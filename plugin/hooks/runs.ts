@@ -12,8 +12,11 @@ export const EMPTY_WATCH: CiWatch = { isTold: false, mustTell: false, conversati
 export const APPEAR_MS = 5 * 60_000
 /** How long a commit whose runs all ended is still followed, for a run another one starts. */
 export const SETTLE_MS = 60_000
-/** How long a commit is followed at most, whatever its runs do. */
-export const MAX_MS = 6 * 3600_000
+/**
+ * How long a commit is followed at most while nothing of its runs changes: a
+ * job may take 6 h on GitHub's own runners, and a run chains several.
+ */
+export const MAX_MS = 24 * 3600_000
 /** The first wait between two checks, and the longest one it grows to. */
 export const FIRST_MS = 10_000
 export const LONGEST_MS = 120_000
@@ -68,11 +71,12 @@ export function noticeRuns(
   return { follow: { ...f, runs: [...kept, ...runs], changedAt: isChanged ? now : f.changedAt }, ends }
 }
 
-/** Whether a follow is over: its runs all ended a while ago, none showed up in time, or it lasted too long. */
+/** Whether a follow is over: its runs all ended a while ago, none showed up in time, or nothing changed for too long. */
 export function isOver(f: CiFollow, now: number): boolean {
-  if (now - f.since >= MAX_MS) return true
-  if (f.runs.length === 0) return now - f.since >= APPEAR_MS
-  return f.runs.every(isFinal) && now - f.changedAt >= SETTLE_MS
+  const still = now - f.changedAt
+  if (still >= MAX_MS) return true
+  if (f.runs.length === 0) return still >= APPEAR_MS
+  return f.runs.every(isFinal) && still >= SETTLE_MS
 }
 
 /** Where `t` is followed already: its commit as a whole, the same run of it, or a run of the commit `t` names whole; -1 when not. */
@@ -84,13 +88,14 @@ export function followOf(follows: readonly CiFollow[], t: Target): number {
 /**
  * The follows with `t` added, last. A commit already followed is followed
  * once: a run of it adds nothing, and following the whole commit widens a
- * run's following. What it learns of the branch or the PR is kept.
+ * run's following. What it learns of the branch or the PR is kept, and the time
+ * it may last starts over: what triggered it again may start runs again.
  */
 export function addFollow(follows: readonly CiFollow[], t: Target, by: string, now: number): CiFollow[] {
   const at = followOf(follows, t)
   if (at === -1) return [...follows, { ...t, by, since: now, changedAt: now, runs: [] }]
   const f = follows[at] as CiFollow
-  const merged: CiFollow = { ...f, run: t.run === null ? null : f.run, branch: f.branch ?? t.branch, pr: f.pr ?? t.pr }
+  const merged: CiFollow = { ...f, run: t.run === null ? null : f.run, branch: f.branch ?? t.branch, pr: f.pr ?? t.pr, changedAt: now }
   return follows.map((x, i) => (i === at ? merged : x))
 }
 

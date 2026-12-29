@@ -258,6 +258,49 @@ test('gh run rerun follows that run alone', async ($, on) => {
   expect((follows())[0]?.runs.map(r => r.id)).toEqual(['51'])
 })
 
+test('gh run rerun of a run named by a variable follows the run it started again', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  const gh = ghWith(() => [ghRun(51, 'queued', '', { attempt: 2 })])
+  // A run started again keeps its id and starts anew.
+  const starts = () => [{ databaseId: 60, startedAt: '2026-12-23T09:50:00Z' }, { databaseId: 51, startedAt: world.calls.includes('ran') ? '2026-12-23T10:00:00Z' : '2026-12-23T09:00:00Z' }]
+  world.gh = args => (args.includes('databaseId,startedAt') ? { exitCode: 0, stdout: JSON.stringify(starts()) } : gh(args))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run" --failed')
+  expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
+  expect(rows()).toEqual([])
+})
+
+test('gh run rerun of a run that is not found is told to the session', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'gh run rerun "$run"', 'sub1')
+  await clock.advance(3000)
+  expect(follows()).toEqual([])
+  expect(rows()).toMatchObject([{ text: expect.stringContaining('follow_ci with `run`'), agentId: 'sub1' }])
+})
+
+test("a run cancelled by GitHub's 6 h limit is told, and so is the rerun that follows it", async ($, on) => {
+  const { clock, world, follows } = engine(on)
+  const HOUR = 3600_000
+  let runs = [ghRun(51, 'in_progress', '')]
+  world.gh = ghWith(() => runs)
+  await start($)
+  await bash($, clock, 'git push')
+  await clock.advance(6 * HOUR + 60_000)
+  runs = [ghRun(51, 'completed', 'cancelled', { updatedAt: '2026-12-23T16:01:00Z' })]
+  await clock.advance(2 * 60_000)
+  expect(world.prompts.map(p => p.split('\n')[0])).toEqual(['CI pipeline cancelled.'])
+  runs = [ghRun(51, 'in_progress', '', { attempt: 2 })]
+  await bash($, clock, 'gh run rerun 51')
+  await clock.advance(6 * HOUR + 60_000)
+  runs = [ghRun(51, 'completed', 'cancelled', { attempt: 2, updatedAt: '2026-12-23T22:04:00Z' })]
+  await clock.advance(2 * 60_000)
+  expect(world.prompts).toHaveLength(2)
+  await clock.advance(10 * 60_000)
+  expect(follows()).toEqual([])
+})
+
 test('Azure DevOps: a push follows its commit and the builds of its PR', async ($, on) => {
   const { clock, world, follows, latest } = engine(on, { remote: 'https://acme@dev.azure.com/acme/Shop/_git/shop' })
   let builds = [azBuild(40, 'inProgress', null, { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merge0', reason: 'pullRequest', queueTime: '2026-12-23T10:00:20Z' })]
