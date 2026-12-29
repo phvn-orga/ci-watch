@@ -391,6 +391,23 @@ test('Azure DevOps: a push is told the build of a pull request opened after it, 
   expect(world.prompts[0]).toContain('CI pipeline passed.')
 })
 
+test('Azure DevOps: a build followed by its commit and by its id is told once', async ($, on) => {
+  const { clock, world, follows } = engine(on, { remote: AZURE_REMOTE })
+  const running = { ...AZ_PR_BUILD, status: 'inProgress', result: null, queueTime: '2026-12-23T10:00:20Z', finishTime: null }
+  let builds: unknown[] = [running]
+  const listed = azWith(() => builds, () => false)
+  world.az = args => (args.join(' ').startsWith('pipelines runs show') ? { exitCode: 0, stdout: JSON.stringify(builds[0]) } : listed(args))
+  await start($)
+  await bash($, clock, 'git push -u origin feat')
+  await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', run: '1890' } as any)
+  expect(follows()).toHaveLength(2)
+  await clock.advance(60_000)
+  builds = [{ ...AZ_PR_BUILD, queueTime: '2026-12-23T10:00:20Z', finishTime: '2026-12-23T10:04:00Z' }]
+  await clock.advance(4 * 60_000)
+  expect(world.prompts).toHaveLength(1)
+  expect(world.prompts[0]).toContain('CI pipeline passed.')
+})
+
 test('Azure DevOps: follow_ci finds the build of a pull request queued before the call', async ($, on) => {
   const { clock, world } = engine(on, { remote: AZURE_REMOTE })
   let builds = [{ ...AZ_PR_BUILD, status: 'inProgress', result: null as string | null, queueTime: '2026-12-23T09:50:00Z', finishTime: null as string | null }]

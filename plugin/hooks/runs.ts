@@ -31,7 +31,7 @@ export const isFinal = (r: { state: string }) => r.state !== 'queued' && r.state
 const repoKey = (repo: string) => repo.toLowerCase()
 
 /** One run of one repository, ended at one time: Azure DevOps reruns a build under its id. */
-const runKey = (repo: string, r: { id: string; attempt: number; endedAt: string | null }) => `${repoKey(repo)} ${r.id}#${r.attempt}@${r.endedAt ?? ''}`
+export const runKey = (repo: string, r: { id: string; attempt: number; endedAt: string | null }) => `${repoKey(repo)} ${r.id}#${r.attempt}@${r.endedAt ?? ''}`
 
 /** The runs told, by key. */
 export const toldKeys = (latest: readonly EndedRun[]) => new Set(latest.map(e => runKey(e.repo, e)))
