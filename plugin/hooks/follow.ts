@@ -58,6 +58,7 @@ import {
   keepLatest,
   LONGEST_MS,
   noticeRuns,
+  runKey,
   toldKeys,
 } from './runs'
 import type { Stop } from './runs'
@@ -233,8 +234,8 @@ async function check($: $): Promise<{ text: string; conversation: string } | nul
     left = next.length
     return next
   })
-  // A follow stopped or forgotten meanwhile tells nothing.
-  const toTell = ends.filter(e => present.has(e.key)).map(e => e.run)
+  // A follow stopped or forgotten meanwhile tells nothing. A run two follows found, by its commit and by its id, is told once.
+  const toTell = [...new Map(ends.filter(e => present.has(e.key)).map(e => [runKey(e.run.repo, e.run), e.run])).values()]
   if (toTell.length > 0) await updateLatest($, l => keepLatest(l, toTell))
   if (isWorking && present.size > 0 && !(await readWatch($)).isTold) await tellInstruction($)
   if (left === 0) stopChecking()

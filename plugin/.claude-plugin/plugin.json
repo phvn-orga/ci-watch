@@ -1,6 +1,6 @@
 {
   "name": "ci-watch",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Tells the session when each CI run it triggered ends, on GitHub and Azure DevOps.",
   "license": "MIT",
   "types": "./types/index.d.ts"

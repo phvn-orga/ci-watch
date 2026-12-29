@@ -226,7 +226,8 @@ export function azState(status: unknown, result: unknown): RunState {
 export function azRun(b: unknown): CiRun | null {
   if (!isObject(b) || typeof b.id !== 'number') return null
   const state = azState(b.status, b.result)
-  const links = isObject(b._links) && isObject(b._links.web) ? text(b._links.web.href) : null
+  // Its page, from its API address: `az` prints no field whose name starts with `_`, so no `_links`.
+  const api = /^(.+)\/_apis\/build\/builds\/\d+$/i.exec(text(b.url) ?? '')
   return {
     id: String(b.id),
     // A rerun of failed jobs keeps the build: its finish time tells it apart.
@@ -234,7 +235,7 @@ export function azRun(b: unknown): CiRun | null {
     name: isObject(b.definition) ? (text(b.definition.name) ?? '') : '',
     trigger: text(b.reason) ?? '',
     state,
-    url: links,
+    url: api === null ? null : `${api[1]}/_build/results?buildId=${b.id}`,
     endedAt: state === 'queued' || state === 'running' ? null : text(b.finishTime),
   }
 }
@@ -243,8 +244,10 @@ export function azRun(b: unknown): CiRun | null {
  * The builds of `az pipelines runs list` that belong to a followed commit, or
  * null when it printed no list. A build ran the commit (`sourceVersion`), or
  * a pull request's merge of it: Azure DevOps builds a PR on
- * `refs/pull/<id>/merge`, a commit of its own, so a build of the followed PR
- * queued since the following started counts too. A scheduled build is left out.
+ * `refs/pull/<id>/merge`, a commit of its own, and says in the build's
+ * parameters which commit it was queued for. One that does not say it, such as
+ * a run started by hand on that merge, counts for the followed PR when queued
+ * since the following started. A scheduled build is left out.
  */
 export function azRuns(out: string, f: CiFollow): CiRun[] | null {
   const list = parsed(out)
@@ -258,7 +261,9 @@ function azBelongs(b: unknown, f: CiFollow): boolean {
   const repo = isObject(b.repository) ? text(b.repository.name) : null
   if (repo !== null && repo.toLowerCase() !== f.repo.name.toLowerCase()) return false
   if (b.sourceVersion === f.sha) return true
-  if (isObject(b.triggerInfo) && b.triggerInfo['pr.sourceSha'] === f.sha) return true
+  const parameters = parsed(text(b.parameters) ?? '')
+  const head = isObject(parameters) ? text(parameters['system.pullRequest.sourceCommitId']) : null
+  if (head !== null) return head === f.sha
   const queued = Date.parse(text(b.queueTime) ?? '')
   return f.pr !== null && b.sourceBranch === `refs/pull/${f.pr}/merge` && queued >= f.since - SKEW_MS
 }

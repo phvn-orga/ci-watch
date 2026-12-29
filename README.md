@@ -71,9 +71,10 @@ Not followed, by design or limit. Use `follow_ci` for them:
 - `gh workflow run` when it prints no run URL.
 - `gh run rerun` where a variable names the run or the job, when that run is not among the repository's 100 latest, or when several runs started again while the command ran (a loop of reruns, someone else's rerun). The session is told so. When someone else's rerun is the only one seen, it is followed instead.
 - A push to a URL, and tag-only pushes.
+- A pull request completed on Azure DevOps by anything but `az repos pr update` in Bash (an MCP server, `az rest`, the web page): the builds of its target branch.
 
 Not verified:
 
-- Azure DevOps has never run against a real project: `az` output shapes come from its documentation, and the Windows `az.cmd` fallback is untested.
+- The Windows `az.cmd` fallback is untested.
 
 Windows runs in the CI matrix.

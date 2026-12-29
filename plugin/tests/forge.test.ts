@@ -19,7 +19,7 @@ import {
   shownRemote,
   sshRemote,
 } from '../hooks/forge'
-import { AZ_TIMELINE, azBuild, azPrJson, GH_JOBS, GH_RUN_VIEW, ghPrView, ghRun, MERGE_SHA, SHA } from './fixtures'
+import { AZ_PR_BUILD, AZ_TIMELINE, azBuild, azPrJson, GH_JOBS, GH_RUN_VIEW, ghPrView, ghRun, MERGE_SHA, SHA } from './fixtures'
 
 const AZURE = { forge: 'azure', org: 'acme', project: 'Shop', name: 'shop' } as const
 const azFollow = (o: Partial<CiFollow> = {}): CiFollow => ({
@@ -103,32 +103,56 @@ test("a failed GitHub run's failed jobs, and the commits gh names", () => {
   expect(ghRunTarget(GH_RUN_VIEW)).toEqual({ repo: { forge: 'github', owner: 'acme', name: 'shop' }, sha: SHA, branch: 'feat', pr: null, run: '51' })
 })
 
-test("an Azure DevOps project's builds: those of the followed commit, of its PR's merge since, never a schedule's", () => {
+test("an Azure DevOps project's builds: those of the followed commit, never a schedule's", () => {
+  const prBuild = (head: string) => ({ sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merged', reason: 'pullRequest', head })
   const out = JSON.stringify([
     azBuild(1, 'completed', 'succeeded'),
-    azBuild(2, 'inProgress', null, { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merge0', reason: 'pullRequest', queueTime: '2026-12-23T10:00:30Z' }),
-    // A PR build queued long before the following: an earlier push's.
-    azBuild(3, 'completed', 'failed', { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merge-1', reason: 'pullRequest', queueTime: '2026-12-23T08:00:00Z' }),
+    azBuild(2, 'inProgress', null, prBuild(SHA)),
+    // The same pull request's build for another push.
+    azBuild(3, 'completed', 'failed', prBuild('other')),
     azBuild(4, 'completed', 'succeeded', { reason: 'schedule' }),
     azBuild(5, 'completed', 'succeeded', { repo: 'other' }),
-    azBuild(6, 'notStarted', null, { sourceVersion: 'other', triggerInfo: { 'pr.sourceSha': SHA } }),
     azBuild(7, 'completed', 'canceled', { sourceVersion: 'unrelated' }),
   ])
-  expect(azRuns(out, azFollow())?.map(r => r.id)).toEqual(['1', '6'])
-  const withPr = azRuns(out, azFollow({ pr: 7 })) ?? []
-  expect(withPr.map(r => [r.id, r.state])).toEqual([['1', 'pass'], ['2', 'running'], ['6', 'queued']])
-  expect(withPr[0]).toEqual({
+  const runs = azRuns(out, azFollow({ pr: 7 })) ?? []
+  expect(runs.map(r => [r.id, r.state])).toEqual([['1', 'pass'], ['2', 'running']])
+  // The pull request is not known when the push came before it.
+  expect(azRuns(out, azFollow())).toEqual(runs)
+  expect(runs[0]).toEqual({
     id: '1',
     attempt: 1,
     name: 'shop-ci',
     trigger: 'individualCI',
     state: 'pass',
     url: 'https://dev.azure.com/acme/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_build/results?buildId=1',
-    endedAt: '2026-12-23T10:06:40.123Z',
+    endedAt: '2026-12-23T10:06:40.123456+00:00',
   })
   // One run followed: that build alone.
   expect(azRuns(out, azFollow({ run: '7' }))?.map(r => [r.id, r.state])).toEqual([['7', 'cancelled']])
   expect(azRuns('ERROR: TF400813', azFollow())).toBeNull()
+})
+
+test("a real pull request's build is found by the commit it was queued for", () => {
+  const out = JSON.stringify([AZ_PR_BUILD])
+  expect(azRuns(out, azFollow())).toEqual([
+    {
+      id: '1890',
+      attempt: 1,
+      name: 'shop-pr',
+      trigger: 'pullRequest',
+      state: 'pass',
+      url: 'https://acme.visualstudio.com/6ce954b1-ce1f-45d1-b94d-e6bf2464ba2c/_build/results?buildId=1890',
+      endedAt: '2026-12-23T20:30:04.760137+00:00',
+    },
+  ])
+  expect(azRuns(out, azFollow({ sha: 'other', pr: 7 }))).toEqual([])
+})
+
+test("a build on a pull request's merge that names no commit counts when queued since the following started", () => {
+  const manual = (id: number, queueTime: string) => azBuild(id, 'inProgress', null, { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merged', reason: 'manual', queueTime })
+  const out = JSON.stringify([manual(1, '2026-12-23T10:00:30Z'), manual(2, '2026-12-23T08:00:00Z')])
+  expect(azRuns(out, azFollow({ pr: 7 }))?.map(r => r.id)).toEqual(['1'])
+  expect(azRuns(out, azFollow())).toEqual([])
 })
 
 test("a failed build's failed jobs, from its timeline", () => {
