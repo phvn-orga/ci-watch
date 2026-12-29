@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import type { CiFollow, EndedRun } from '../types'
 import { INSTRUCTION } from '../hooks/runs'
-import { AZ_TIMELINE, azBuild, azPrJson, GH_JOBS, GH_RUN_VIEW, ghPrView, ghRun, MERGE_SHA, SHA } from './fixtures'
+import { AZ_PR_BUILD, AZ_TIMELINE, azBuild, azPrJson, GH_JOBS, GH_RUN_VIEW, ghPrView, ghRun, MERGE_SHA, SHA } from './fixtures'
 
 const T0 = Date.parse('2026-12-23T10:00:00Z')
 const CWD = '/w/shop'
@@ -345,26 +345,63 @@ test("a run cancelled by GitHub's 6 h limit is told, and so is the rerun that fo
   expect(follows()).toEqual([])
 })
 
+/** az answering `builds` for the project's builds, and the pull requests of the branch. */
+const azWith = (builds: () => unknown[], isOpen: () => boolean) => (args: string[]): Answer => {
+  const line = args.join(' ')
+  if (line.startsWith('repos pr list')) return { exitCode: 0, stdout: isOpen() ? `[${azPrJson('active')}]` : '[]' }
+  if (line.startsWith('repos pr show')) return { exitCode: 0, stdout: azPrJson('active') }
+  if (line.startsWith('pipelines runs list')) return { exitCode: 0, stdout: JSON.stringify(builds()) }
+  if (line.startsWith('devops invoke')) return { exitCode: 0, stdout: AZ_TIMELINE }
+  return { exitCode: 1, stdout: '' }
+}
+const AZURE_REMOTE = 'https://acme@dev.azure.com/acme/Shop/_git/shop'
+
 test('Azure DevOps: a push follows its commit and the builds of its PR', async ($, on) => {
-  const { clock, world, follows, latest } = engine(on, { remote: 'https://acme@dev.azure.com/acme/Shop/_git/shop' })
-  let builds = [azBuild(40, 'inProgress', null, { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merge0', reason: 'pullRequest', queueTime: '2026-12-23T10:00:20Z' })]
-  world.az = args => {
-    const line = args.join(' ')
-    if (line.startsWith('repos pr list')) return { exitCode: 0, stdout: `[${azPrJson('active')}]` }
-    if (line.startsWith('pipelines runs list')) return { exitCode: 0, stdout: JSON.stringify(builds) }
-    if (line.startsWith('devops invoke')) return { exitCode: 0, stdout: AZ_TIMELINE }
-    return { exitCode: 1, stdout: '' }
-  }
+  const { clock, world, follows } = engine(on, { remote: AZURE_REMOTE })
+  const build = { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merged', reason: 'pullRequest', head: SHA, queueTime: '2026-12-23T10:00:20Z' }
+  let builds = [azBuild(40, 'inProgress', null, build)]
+  world.az = azWith(() => builds, () => true)
   await start($)
   await bash($, clock, 'git push')
   expect(follows()).toMatchObject([{ repo: { forge: 'azure', org: 'acme', project: 'Shop', name: 'shop' }, sha: SHA, pr: 7 }])
   expect(world.calls).toContain('az repos pr list --org https://dev.azure.com/acme --project Shop --repository shop --source-branch feat --status active -o json')
   await clock.advance(10_000)
-  builds = [azBuild(40, 'completed', 'failed', { sourceBranch: 'refs/pull/7/merge', sourceVersion: 'merge0', reason: 'pullRequest', queueTime: '2026-12-23T10:00:20Z', finishTime: '2026-12-23T10:08:00Z' })]
+  builds = [azBuild(40, 'completed', 'failed', { ...build, finishTime: '2026-12-23T10:08:00Z' })]
   await clock.advance(60_000)
   expect(world.prompts).toHaveLength(1)
   expect(world.prompts[0]).toContain('"pipeline": "shop-ci"')
   expect(world.prompts[0]).toContain('Unit tests')
+  expect(world.prompts[0]).toContain('/_build/results?buildId=40&view=logs&j=j1')
+})
+
+test('Azure DevOps: a push is told the build of a pull request opened after it, by another tool than az', async ($, on) => {
+  const { clock, world, follows } = engine(on, { remote: AZURE_REMOTE })
+  let builds: unknown[] = []
+  world.az = azWith(() => builds, () => false)
+  await start($)
+  await bash($, clock, 'git push -u origin feat')
+  expect(follows()).toMatchObject([{ sha: SHA, pr: null }])
+  await clock.advance(60_000)
+  builds = [{ ...AZ_PR_BUILD, status: 'inProgress', result: null, queueTime: '2026-12-23T10:01:10Z', finishTime: null }]
+  await clock.advance(2 * 60_000)
+  expect(follows()).toMatchObject([{ runs: [{ id: '1890', state: 'running' }] }])
+  builds = [{ ...AZ_PR_BUILD, queueTime: '2026-12-23T10:01:10Z', finishTime: '2026-12-23T10:04:00Z' }]
+  await clock.advance(2 * 60_000)
+  expect(world.prompts).toHaveLength(1)
+  expect(world.prompts[0]).toContain('CI pipeline passed.')
+})
+
+test('Azure DevOps: follow_ci finds the build of a pull request queued before the call', async ($, on) => {
+  const { clock, world } = engine(on, { remote: AZURE_REMOTE })
+  let builds = [{ ...AZ_PR_BUILD, status: 'inProgress', result: null as string | null, queueTime: '2026-12-23T09:50:00Z', finishTime: null as string | null }]
+  world.az = azWith(() => builds, () => true)
+  await start($)
+  const r: any = await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', pr: 7 } as any)
+  expect(JSON.stringify(r)).toContain('running: shop-pr (pullRequest)')
+  builds = [{ ...AZ_PR_BUILD, queueTime: '2026-12-23T09:50:00Z', finishTime: '2026-12-23T10:02:00Z' }]
+  await clock.advance(3 * 60_000)
+  expect(world.prompts).toHaveLength(1)
+  expect(world.prompts[0]).toContain('CI pipeline passed.')
 })
 
 test('az repos pr update --status completed follows the commit it merged', async ($, on) => {
