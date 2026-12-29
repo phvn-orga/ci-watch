@@ -16,6 +16,8 @@ import {
   printedPr,
   repoName,
   repoOfRemote,
+  shownRemote,
+  sshRemote,
 } from '../hooks/forge'
 import { AZ_TIMELINE, azBuild, azPrJson, GH_JOBS, GH_RUN_VIEW, ghPrView, ghRun, MERGE_SHA, SHA } from './fixtures'
 
@@ -48,6 +50,23 @@ test('a remote URL names its repository on GitHub or Azure DevOps, any other hos
   expect(repoName(AZURE)).toBe('dev.azure.com/acme/Shop/shop')
   expect(githubRepo('acme/shop')).toEqual(github)
   expect(githubRepo('https://github.com/acme/shop/actions/runs/51')).toEqual(github)
+})
+
+test('an SSH remote names its destination, for an alias to be resolved', () => {
+  const alias = { destination: 'git@github-work', path: 'acme/shop.git' }
+  expect(sshRemote('git@github-work:acme/shop.git\n')).toEqual(alias)
+  expect(sshRemote('git@github-work:/acme/shop.git')).toEqual(alias)
+  expect(sshRemote('ssh://git@github-work:443/acme/shop.git')).toEqual(alias)
+  expect(sshRemote('github-work:acme/shop.git')).toEqual({ ...alias, destination: 'github-work' })
+  for (const other of ['https://example.com/acme/shop.git', 'file:///srv/shop.git', '/srv/git/shop.git', '../shop.git', 'C:/work/shop.git', 'C:\\work\\shop.git']) expect(sshRemote(other)).toBeNull()
+  // GitHub's SSH over the HTTPS port.
+  expect(repoOfRemote('git@ssh.github.com:acme/shop.git')).toEqual({ forge: 'github', owner: 'acme', name: 'shop' })
+})
+
+test('a remote is shown without the credentials it holds', () => {
+  expect(shownRemote('https://me:se@cret@example.com/acme/shop.git\n')).toBe('https://example.com/acme/shop.git')
+  expect(shownRemote('https://token@example.com/acme/shop.git')).toBe('https://example.com/acme/shop.git')
+  expect(shownRemote('git@github-work:acme/shop.git')).toBe('git@github-work:acme/shop.git')
 })
 
 test('what gh prints names the PR or the run it acted on', () => {

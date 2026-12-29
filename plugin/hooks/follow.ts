@@ -14,7 +14,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { CiFollow, CiRun, EndedRun, Repo } from '../types'
-import { exec, run } from './cli'
+import { exec, replaceIssue, run, sshHost } from './cli'
 import type { Ran } from './cli'
 import {
   azBranchSha,
@@ -37,6 +37,8 @@ import {
   printedPr,
   repoName,
   repoOfRemote,
+  shownRemote,
+  sshRemote,
 } from './forge'
 import type { Target } from './forge'
 import {
@@ -128,9 +130,9 @@ export function checkSoon($: $) {
   schedule($, FIRST_MS)
 }
 
-/** A row the session reads and the person does not see. */
-export function tell($: $, text: string) {
-  return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+/** A row the session, or one of its agents, reads and the person does not see. */
+export function tell($: $, text: string, agentId?: string) {
+  return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] }, ...(agentId === undefined ? {} : { agentId }) })
 }
 
 // ---------------------------------------------------------------------------
@@ -255,15 +257,24 @@ async function followAll($: $, targets: readonly Target[], by: string) {
 // ---------------------------------------------------------------------------
 // The commands that trigger runs
 
-/** The repository a local folder pushes to: its branch's push remote, `origin` otherwise. */
-async function remoteRepo($: $, dir: string, remote?: string): Promise<Repo | null> {
+/** The repository a remote URL points to, through an SSH host alias too; null when it is on no forge read here. */
+async function repoAt($: $, url: string): Promise<Repo | null> {
+  const repo = repoOfRemote(url)
+  const ssh = repo === null ? sshRemote(url) : null
+  if (ssh === null) return repo
+  const host = await sshHost($, ssh.destination)
+  return host === null ? null : repoOfRemote(`git@${host}:${ssh.path}`)
+}
+
+/** Where a local folder pushes to, its branch's push remote or `origin` unless `remote` is named: the URL, and the repository there. */
+async function remoteOf($: $, dir: string, remote?: string): Promise<{ url: string; repo: Repo | null } | null> {
   let name = remote
   if (name === undefined) {
     const push = await run($, 'git', ['rev-parse', '--abbrev-ref', '@{push}'], dir)
     name = push?.stdout.trim().split('/')[0] || 'origin'
   }
   const url = await run($, 'git', ['remote', 'get-url', '--push', name], dir)
-  return url === null ? null : repoOfRemote(url.stdout)
+  return url === null ? null : { url: url.stdout, repo: await repoAt($, url.stdout) }
 }
 
 /** The active pull request of an Azure DevOps branch: its builds run on the PR's merge, not on the branch. */
@@ -299,22 +310,32 @@ export async function beforeBash($: $, command: string, cwd: string): Promise<Pe
   }
 }
 
-/** What a trigger concerns, once the command succeeded: the commits to follow. */
-async function targetsOf($: $, t: Trigger, pending: Pending, output: string): Promise<Target[]> {
+type Push = Trigger & { kind: 'push' }
+
+/** What a push sent, once it succeeded: the commits to follow, and in words the remotes not recognised, whose commits are not. */
+async function sentBy($: $, t: Push, pending: Pending): Promise<{ targets: Target[]; ignored: string[] }> {
+  const targets: Target[] = []
+  const ignored: string[] = []
+  const before = t.dir === undefined ? undefined : pending.refs.get(t.dir)
+  const after = t.dir === undefined ? null : await readRefs($, t.dir)
+  if (t.dir === undefined || before === undefined || after === null) return { targets, ignored }
+  const moved = pushed(t, before, after)
+  for (const name of new Set(moved.map(p => p.remote))) {
+    const remote = await remoteOf($, t.dir, name)
+    if (remote === null) continue
+    const { url, repo } = remote
+    const said = `Pushes to ${name} from ${t.dir} are not followed: `
+    const issue = repo === null ? `${said}${shownRemote(url)} is not recognised as a GitHub or Azure DevOps repository.` : null
+    await replaceIssue($, i => i.startsWith(said), issue)
+    if (issue !== null) ignored.push(issue)
+    if (repo !== null) targets.push(...moved.filter(p => p.remote === name).map(p => ({ repo, sha: p.sha, branch: p.branch, pr: null, run: null })))
+  }
+  return { targets, ignored }
+}
+
+/** What a trigger other than a push concerns, once the command succeeded: the commits to follow. */
+async function targetsOf($: $, t: Exclude<Trigger, Push>, output: string): Promise<Target[]> {
   switch (t.kind) {
-    case 'push': {
-      const before = t.dir === undefined ? undefined : pending.refs.get(t.dir)
-      const after = t.dir === undefined ? null : await readRefs($, t.dir)
-      if (t.dir === undefined || before === undefined || after === null) return []
-      const targets: Target[] = []
-      for (const p of pushed(t, before, after)) {
-        const repo = await remoteRepo($, t.dir, p.remote)
-        if (repo === null) continue
-        const pr = repo.forge === 'azure' ? await azActivePr($, repo, p.branch) : null
-        targets.push({ repo, sha: p.sha, branch: p.branch, pr, run: null })
-      }
-      return targets
-    }
     case 'gh-pr': {
       const said = printedPr(output)
       const subject = said === null ? t.subject?.replace(/^#/, '') : String(said.number)
@@ -363,18 +384,36 @@ async function ghRunOf($: $, id: string, repo: string | null, dir: string | unde
   return target === null ? [] : [target]
 }
 
+/** A pushed commit with the pull request its builds run on, on Azure DevOps. */
+async function withPr($: $, t: Target): Promise<Target> {
+  return t.repo.forge === 'azure' && t.branch !== null ? { ...t, pr: await azActivePr($, t.repo, t.branch) } : t
+}
+
 /**
  * After a Bash call that succeeded: follows what its triggers concern, found
  * out of `serial`, which they would hold up (a completion read again later).
- * Never throws.
+ * Tells whoever pushed, before it goes on, of the pushes that are not
+ * followed: it would wait for their CI. Never throws.
  */
-export function afterBash($: $, pending: Pending, output: string) {
+export async function afterBash($: $, pending: Pending, output: string, agentId?: string) {
+  const pushes = new Map<Trigger, Target[]>()
+  const ignored = new Set<string>()
+  for (const t of pending.triggers) {
+    if (t.kind !== 'push') continue
+    const sent = await sentBy($, t, pending).catch(() => ({ targets: [], ignored: [] }))
+    pushes.set(t, sent.targets)
+    for (const i of sent.ignored) ignored.add(i)
+  }
   void (async () => {
     for (const t of pending.triggers) {
-      const targets = await targetsOf($, t, pending, output).catch(() => [])
+      const found = t.kind === 'push' ? Promise.all((pushes.get(t) ?? []).map(p => withPr($, p))) : targetsOf($, t, output)
+      const targets = await found.catch(() => [])
       await serial(() => followAll($, targets, commandOf(t)))
     }
   })().catch(() => undefined)
+  for (const i of ignored) {
+    await tell($, `${i} No prompt will say how its CI ends. If it is on one of them, use follow_ci with \`repo\` (OWNER/REPO on GitHub, or its https URL).`, agentId).catch(() => undefined)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -386,10 +425,10 @@ export type FollowInput = { repo?: string; branch?: string; pr?: number; commit?
 async function repoOf($: $, given: string | undefined, cwd: string): Promise<{ repo: Repo; dir: string | null } | null> {
   const path = resolveDir(cwd, given ?? '.')
   if (path !== undefined && (await run($, 'git', ['rev-parse', '--show-toplevel'], path)) !== null) {
-    const repo = await remoteRepo($, path)
+    const repo = (await remoteOf($, path))?.repo ?? null
     return repo === null ? null : { repo, dir: path }
   }
-  const repo = given === undefined ? null : (repoOfRemote(given) ?? githubRepo(given))
+  const repo = given === undefined ? null : ((await repoAt($, given)) ?? githubRepo(given))
   return repo === null ? null : { repo, dir: null }
 }
 

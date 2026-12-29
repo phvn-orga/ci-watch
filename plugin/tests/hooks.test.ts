@@ -26,6 +26,8 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
     bash: { stdout: '', isError: false, background: false },
     gh: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
     az: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
+    // `github-work` is an alias of github.com in the SSH config; any other host is its own.
+    ssh: (args: string[]): Answer => ({ exitCode: 0, stdout: `host x\nuser git\nhostname ${args.at(-1)?.replace(/^.*@/, '').replace('github-work', 'github.com')}\nport 22\n` }),
     calls: [] as string[],
     prompts: [] as string[],
     toasts: [] as string[],
@@ -37,10 +39,11 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
     // Released by the test: a prompt submitted while the session is busy waits for its turn.
     busy: null as Promise<void> | null,
   }
-  const answer = (argv: string[]): Answer => {
+  const answer = (argv: string[], cwd: string): Answer => {
     const [cli, ...args] = argv
     if (cli === 'gh') return world.gh(args)
     if (cli === 'az' || cli === 'az.cmd') return world.az(args)
+    if (cli === 'ssh') return world.ssh(args)
     const line = args.join(' ')
     if (line.startsWith('for-each-ref')) {
       const heads = Object.entries(world.heads).map(([b, sha]) => `${b === 'feat' ? '*' : ' '} ${sha} refs/heads/${b}`)
@@ -49,7 +52,7 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
     }
     if (line === 'rev-parse --abbrev-ref @{push}') return { exitCode: 0, stdout: 'origin/feat\n' }
     if (line === 'remote get-url --push origin') return { exitCode: 0, stdout: `${opts.remote ?? 'git@github.com:acme/shop.git'}\n` }
-    if (line === 'rev-parse --show-toplevel') return { exitCode: 0, stdout: `${CWD}\n` }
+    if (line === 'rev-parse --show-toplevel' && cwd === CWD) return { exitCode: 0, stdout: `${CWD}\n` }
     if (line === 'symbolic-ref --short HEAD') return { exitCode: 0, stdout: 'feat\n' }
     return { exitCode: 128, stdout: '', stderr: 'fatal' }
   }
@@ -60,7 +63,7 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
       await clock.sleep(world.slow)
       return { deny: `${argv[0]}: timed out` }
     }
-    const a = answer(argv)
+    const a = answer(argv, e.init?.cwd ?? CWD)
     if (a === 'missing') return { deny: `${argv[0]}: not found` }
     return { value: { exitCode: a.exitCode, stdout: a.stdout, stderr: a.stderr ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -92,9 +95,10 @@ const engine = (on: any, opts: { remote?: string } = {}) => {
   const state: Record<string, unknown> = {}
   on('state.set', { plugin: 'ci-watch' }, (_: any, e: any, next: any) => ((state[e.key] = e.value?.value), next(e)))
   const told = () => session.appended().filter((r: any) => r.message.content[0]?.text === INSTRUCTION).length
+  const rows = () => session.appended().map((r: any) => ({ text: String(r.message.content[0]?.text), agentId: r.agentId }))
   const follows = () => (state.follows ?? []) as CiFollow[]
   const latest = () => (state.latest ?? []) as EndedRun[]
-  return { clock, world, told, follows, latest }
+  return { clock, world, told, rows, follows, latest }
 }
 
 const start = ($: any) => $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
@@ -164,6 +168,60 @@ test('a push that failed, or sent nothing, follows nothing', async ($, on) => {
   await bash($, clock, 'git status && git log')
   await bash($, clock, 'git push')
   expect(follows()).toEqual([])
+})
+
+test('a push through an SSH host alias is followed', async ($, on) => {
+  const { clock, world, follows } = engine(on, { remote: 'git@github-work:acme/shop.git' })
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'git push')
+  expect(world.calls).toContain('ssh -G -- git@github-work')
+  expect(follows()).toMatchObject([{ repo: { forge: 'github', owner: 'acme', name: 'shop' }, sha: SHA, branch: 'feat', by: 'git push' }])
+  expect(world.toasts).toEqual([])
+})
+
+test('a push to a remote that is not recognised is told to the session with its result, to the person once', async ($, on) => {
+  const opts = { remote: 'https://me:secret@gitlab.com/acme/shop.git' }
+  const { clock, world, rows, follows } = engine(on, opts)
+  world.gh = ghWith(() => [])
+  await start($)
+  // What was told by the time the push answered: the session reads it before it goes on.
+  const push = async (agentId?: string) => {
+    const before = rows().length
+    world.pushed = OLD
+    await $.tool.call({ tool: 'Bash', command: 'git push', ...(agentId ? { agentId } : {}) })
+    const told = rows().slice(before)
+    await clock.settle()
+    return told
+  }
+  const issue = 'Pushes to origin from /w/shop are not followed: https://gitlab.com/acme/shop.git is not recognised as a GitHub or Azure DevOps repository.'
+  expect(await push()).toMatchObject([{ text: expect.stringContaining(issue) }])
+  expect(await push('sub1')).toMatchObject([{ text: expect.stringContaining(issue), agentId: 'sub1' }])
+  expect(follows()).toEqual([])
+  expect(world.toasts).toEqual([`ci-watch: ${issue}`])
+  const said = async () => JSON.stringify(await $.command.run({ command: 'ci-watch' } as any))
+  expect(await said()).toContain(issue)
+
+  // An alias ssh does not resolve is not recognised either.
+  opts.remote = 'git@github-work:acme/shop.git'
+  const { ssh } = world
+  world.ssh = () => 'missing'
+  expect(await push()).toMatchObject([{ text: expect.stringContaining('git@github-work:acme/shop.git is not recognised') }])
+
+  // Once it is, nothing is left to say.
+  world.ssh = ssh
+  expect(await push()).toEqual([])
+  expect(follows()).toHaveLength(1)
+  expect(await said()).not.toContain('not recognised')
+})
+
+test('follow_ci finds the repository through an SSH host alias, of the folder or of a URL', async ($, on) => {
+  const { world, follows } = engine(on, { remote: 'git@github-work:acme/shop.git' })
+  world.gh = ghWith(() => [ghRun(51, 'in_progress', '')])
+  await start($)
+  await $.tool.call({ tool: 'mcp__ci-watch__follow_ci' } as any)
+  await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'ssh://git@github-work/acme/cart.git', branch: 'main' } as any)
+  expect(follows()).toMatchObject([{ repo: { owner: 'acme', name: 'shop' } }, { repo: { owner: 'acme', name: 'cart' } }])
 })
 
 test("a subagent's push is followed; a workflow agent's is the workflow's", async ($, on) => {

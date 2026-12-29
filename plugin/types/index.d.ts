@@ -65,7 +65,7 @@ export type CiWatch = {
   conversation: string | null
   /** The id of the main conversation's first message when last read: gone in the same conversation, it was compacted. */
   head: string | null
-  /** What keeps a CLI from being used (`gh is not signed in...`), each said once until it works again. */
+  /** What keeps runs from being followed (`gh is not signed in...`, a remote not recognised), each said once until it works. */
   issues: string[]
 }
 

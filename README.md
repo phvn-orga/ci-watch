@@ -11,6 +11,8 @@ A session is told only of the runs it triggered:
 - The commits it pushed with `git push`. A pull request's pipelines and a rerun on the same commit are covered.
 - What it ran that starts runs: `gh pr create`, `gh pr ready`, `gh pr merge`, `gh workflow run`, `gh run rerun`, and the `az` counterparts (`az pipelines run`, `az repos pr create`, `az repos pr update`).
 
+A remote that goes through an SSH host alias (`git@github-work:owner/name.git`) is recognised by its real host, as `ssh -G` gives it. A push to a remote on neither forge is not followed: the session is told so each time, you see it once in a toast, and `/ci-watch` keeps saying it.
+
 Two sessions on one worktree never handle the same failure. The forges are queried through `gh` and `az`, only while a followed run is under way: the first check comes 10 s after the trigger, then the delay doubles up to 2 min between checks, and a following is dropped after 6 h.
 
 ## Install
@@ -56,7 +58,7 @@ State kept under `ci-watch` in `$.state`, typed in [`plugin/types/index.d.ts`](p
 | --- | --- |
 | `follows` | The commits or runs followed, each with its repository, branch, pull request, what started it, and its runs and their states. |
 | `latest` | The runs that ended and were told, newest last. |
-| `watch` | Bookkeeping: whether the session was told, the conversation it is for, and the CLI problems reported. |
+| `watch` | Bookkeeping: whether the session was told, the conversation it is for, and the problems reported: a CLI that does not work, a remote not recognised. |
 
 The mod does not add a noun to `$` yet: read the state.
 
