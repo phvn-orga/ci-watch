@@ -37,6 +37,9 @@ const ISSUES: Record<Cli, { missing: string; signedOut: string }> = {
 }
 const AZ_DEVOPS = 'az has no azure-devops extension (`az extension add --name azure-devops`): ci-watch cannot follow Azure DevOps runs.'
 
+/** Whether `issue` is a forge's CLI that does not work. */
+export const isCliIssue = (issue: string) => [...Object.values(ISSUES).flatMap(i => [i.missing, i.signedOut]), AZ_DEVOPS].includes(issue)
+
 /** Records `issue` of `cli` (null: it worked), and toasts an issue new to the list. */
 async function noteIssue($: $, cli: Cli, issue: string | null) {
   const own = new Set([ISSUES[cli].missing, ISSUES[cli].signedOut, ...(cli === 'az' ? [AZ_DEVOPS] : [])])

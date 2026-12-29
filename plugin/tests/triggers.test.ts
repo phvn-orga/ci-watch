@@ -46,10 +46,14 @@ test('gh: a PR created, made ready or merged, a workflow run, a run rerun', () =
   expect(one('gh pr merge -m 7 --delete-branch')).toEqual([{ kind: 'gh-pr', verb: 'merge', dir: CWD, repo: null, subject: '7' }])
   expect(one('gh pr merge --squash --repo=acme/shop https://github.com/acme/shop/pull/7')[0]).toMatchObject({ repo: 'acme/shop', subject: 'https://github.com/acme/shop/pull/7' })
   expect(one('gh workflow run deploy.yml --ref feat -f env=staging')).toEqual([{ kind: 'gh-workflow', dir: CWD, repo: null }])
-  expect(one('gh run rerun 51 --failed')).toEqual([{ kind: 'gh-rerun', dir: CWD, repo: null, run: '51' }])
-  // A run named by a variable or by one of its jobs: what the command line says is not enough to find it.
-  for (const command of ['run=$(gh run list -L 1 --json databaseId -q ".[0].databaseId"); gh run rerun "$run" --failed', 'gh run rerun $(cat id)', 'gh run rerun --job 3', 'gh run rerun -j 3']) {
-    expect({ command, found: one(command) }).toEqual({ command, found: [{ kind: 'gh-rerun', dir: CWD, repo: null, run: null }] })
+  expect(one('gh run rerun 51 --failed')).toEqual([{ kind: 'gh-rerun', dir: CWD, repo: null, run: '51', job: null }])
+  // `gh` takes the job over the run when both are named.
+  for (const command of ['gh run rerun --job 3', 'gh run rerun -j 3', 'gh run rerun --job=3', 'gh run rerun -j3', 'gh run rerun 51 --job 3']) {
+    expect({ command, found: one(command) }).toEqual({ command, found: [{ kind: 'gh-rerun', dir: CWD, repo: null, run: null, job: '3' }] })
+  }
+  // A run or a job named by a variable: what the command line says is not enough to find it.
+  for (const command of ['run=$(gh run list -L 1 --json databaseId -q ".[0].databaseId"); gh run rerun "$run" --failed', 'gh run rerun $(cat id)', 'gh run rerun --job "$job"']) {
+    expect({ command, found: one(command) }).toEqual({ command, found: [{ kind: 'gh-rerun', dir: CWD, repo: null, run: null, job: null }] })
   }
 })
 

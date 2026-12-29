@@ -69,7 +69,7 @@ Not followed, by design or limit. Use `follow_ci` for them:
 - Auto-merge and merge-queue merges.
 - A command sent to the background (`run_in_background`): whether it went through is not known when the call answers.
 - `gh workflow run` when it prints no run URL.
-- `gh run rerun` of a run the command line does not name by its id (a variable, `--job`), when that run is not among the repository's 100 latest. The session is told so.
+- `gh run rerun` where a variable names the run or the job, when that run is not among the repository's 100 latest, or when several runs started again while the command ran (a loop of reruns, someone else's rerun). The session is told so. When someone else's rerun is the only one seen, it is followed instead.
 - A push to a URL, and tag-only pushes.
 
 Not verified:

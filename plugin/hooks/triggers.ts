@@ -12,14 +12,14 @@ import { gitCommand, programs } from './shell'
  *   `branches` the branches named (`HEAD` the current one), `current` for
  *   none named, `all` for `--all`, `--branches` or `--mirror`.
  * - `gh-pr`: `repo` as `-R` gave it, `subject` the PR as named, if at all.
- * - `gh-rerun`: `run` the run's id, null when the line does not say it (a
- *   variable, `--job`).
+ * - `gh-rerun`: `run` the run's id, or `job` the id of one of its jobs; both
+ *   null when the line does not say them (a variable).
  */
 export type Trigger =
   | { kind: 'push'; dir: string | undefined; remote: string | null; branches: string[] | 'current' | 'all' }
   | { kind: 'gh-pr'; verb: 'create' | 'ready' | 'merge'; dir: string | undefined; repo: string | null; subject: string | null }
   | { kind: 'gh-workflow'; dir: string | undefined; repo: string | null }
-  | { kind: 'gh-rerun'; dir: string | undefined; repo: string | null; run: string | null }
+  | { kind: 'gh-rerun'; dir: string | undefined; repo: string | null; run: string | null; job: string | null }
   | { kind: 'az-run'; dir: string | undefined }
   | { kind: 'az-pr-create'; dir: string | undefined }
   | { kind: 'az-pr-complete'; dir: string | undefined; id: string }
@@ -109,8 +109,11 @@ function gh(args: string[], dir: string | undefined): Trigger | null {
   let repo: string | null = null
   const words: string[] = []
   const flags: string[] = []
+  let job: string | null = null
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string
+    if (arg === '-j' || arg === '--job') job = args[i + 1] ?? null
+    else if (/^(-j|--job=)/.test(arg)) job = arg.replace(/^(-j|--job)=?/, '')
     if (arg === '-R' || arg === '--repo') repo = args[i + 1] ?? null
     else if (arg.startsWith('--repo=')) repo = arg.slice('--repo='.length)
     if (arg.startsWith('-')) flags.push(arg)
@@ -127,8 +130,9 @@ function gh(args: string[], dir: string | undefined): Trigger | null {
   if (group === 'workflow' && verb === 'run') return { kind: 'gh-workflow', dir, repo }
   if (group === 'run' && verb === 'rerun') {
     // `gh` takes the job over the run when both are named, and neither is no rerun.
-    if (flags.some(f => /^(-j|--job)/.test(f))) return { kind: 'gh-rerun', dir, repo, run: null }
-    if (subject !== undefined) return { kind: 'gh-rerun', dir, repo, run: /^\d+$/.test(subject) ? subject : null }
+    const id = (value: string) => (/^\d+$/.test(value) ? value : null)
+    if (job !== null) return { kind: 'gh-rerun', dir, repo, run: null, job: id(job) }
+    if (subject !== undefined) return { kind: 'gh-rerun', dir, repo, run: id(subject), job: null }
   }
   return null
 }

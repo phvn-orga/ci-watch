@@ -14,7 +14,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { CiFollow, CiRun, EndedRun, Repo } from '../types'
-import { exec, replaceIssue, run, sshHost } from './cli'
+import { exec, isCliIssue, replaceIssue, run, sshHost } from './cli'
 import type { Ran } from './cli'
 import {
   azBranchSha,
@@ -131,9 +131,16 @@ export function checkSoon($: $) {
   schedule($, FIRST_MS)
 }
 
-/** A row the session, or one of its agents, reads and the person does not see. */
+/** A row the session reads and the person does not see. */
 export function tell($: $, text: string, agentId?: string) {
   return $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] }, ...(agentId === undefined ? {} : { agentId }) })
+}
+
+/** Tells whoever ran a command, `agentId` or the main conversation, which hears it too for a subagent that ended. Never throws. */
+async function tellCaller($: $, text: string, agentId: string | undefined) {
+  const r = await tell($, text, agentId).catch(() => ({ deny: 'failed' }))
+  if (r.deny === undefined || agentId === undefined) return
+  await tell($, `For a command of a subagent that has ended: ${text}`).catch(() => undefined)
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +295,7 @@ async function azActivePr($: $, repo: Repo & { forge: 'azure' }, branch: string)
 /**
  * What a Bash call that triggers runs needs from before it ran: its triggers,
  * the branches a push may move, by folder, and when the runs last started for
- * a rerun whose run the command line does not say.
+ * a rerun whose run the command line does not say, by itself or by a job.
  */
 export type Pending = { triggers: Trigger[]; refs: Map<string, Refs>; starts: Map<Trigger, Map<string, string>> }
 
@@ -312,7 +319,7 @@ export async function beforeBash($: $, command: string, cwd: string): Promise<Pe
     const refs = new Map<string, Refs>()
     const starts: Pending['starts'] = new Map()
     for (const t of triggers) {
-      if (t.kind === 'gh-rerun' && t.run === null) starts.set(t, await readStarts($, t))
+      if (t.kind === 'gh-rerun' && t.run === null && t.job === null) starts.set(t, await readStarts($, t))
       if (t.kind !== 'push' || t.dir === undefined || refs.has(t.dir)) continue
       const before = await readRefs($, t.dir)
       if (before !== null) refs.set(t.dir, before)
@@ -347,8 +354,8 @@ async function sentBy($: $, t: Push, pending: Pending): Promise<{ targets: Targe
   return { targets, ignored }
 }
 
-/** What a trigger other than a push concerns, once the command succeeded: the commits to follow. */
-async function targetsOf($: $, t: Exclude<Trigger, Push>, pending: Pending, output: string): Promise<Target[]> {
+/** What a trigger other than a push or a rerun concerns, once the command succeeded: the commits to follow. */
+async function targetsOf($: $, t: Exclude<Trigger, Push | Rerun>, output: string): Promise<Target[]> {
   switch (t.kind) {
     case 'gh-pr': {
       const said = printedPr(output)
@@ -366,11 +373,7 @@ async function targetsOf($: $, t: Exclude<Trigger, Push>, pending: Pending, outp
     case 'gh-workflow': {
       // `gh` prints the run it created where GitHub says it.
       const page = printedPage(output, 'actions/runs')
-      return page === null ? [] : ghRunOf($, page.id, ghRepo(page.repo), t.dir)
-    }
-    case 'gh-rerun': {
-      const ids = t.run === null ? await startedAgain($, t, pending.starts.get(t) ?? new Map()) : [t.run]
-      return (await Promise.all(ids.map(id => ghRunOf($, id, t.repo, t.dir)))).flat()
+      return page === null ? [] : ghRunOf($, [page.id], ghRepo(page.repo), t.dir)
     }
     case 'az-run': {
       const target = azBuildTarget(output)
@@ -394,21 +397,38 @@ async function targetsOf($: $, t: Exclude<Trigger, Push>, pending: Pending, outp
   }
 }
 
+/** The run `gh run rerun` started again, once it succeeded; in words why none is followed when it is not known. */
+async function rerunBy($: $, t: Rerun, pending: Pending): Promise<{ targets: Target[]; unknown: string | null }> {
+  let named = t.job !== null ? ['--job', t.job] : t.run !== null ? [t.run] : null
+  if (named === null) {
+    const ids = await startedAgain($, t, pending.starts.get(t) ?? new Map())
+    if (ids.length > 1) {
+      const unknown = `Several runs started again while \`gh run rerun\` ran: ${ids.join(', ')}. Which of them it started is not known, so none is followed for it. Use follow_ci with \`run\` for each one to follow.`
+      return { targets: [], unknown }
+    }
+    named = ids.length === 1 ? ids : null
+  }
+  const targets = named === null ? [] : await ghRunOf($, named, t.repo, t.dir)
+  // The command may have gone through without a rerun, as in `gh run rerun $run || true`.
+  const unknown = 'If `gh run rerun` started a run again, that run was not found: no prompt will say how it ends. Use follow_ci with `run` to follow it.'
+  return { targets, unknown: targets.length === 0 ? unknown : null }
+}
+
 /**
  * The runs started again since `before`: `gh run rerun` prints nothing out of a
- * terminal, so the runs say it. Read once more a little later when none shows yet.
+ * terminal, so the runs say it. Read twice, as one may show a little later.
  */
 async function startedAgain($: $, t: Rerun, before: Map<string, string>): Promise<string[]> {
   if (before.size === 0) return []
   const moved = async () => [...(await readStarts($, t))].filter(([id, at]) => before.has(id) && before.get(id) !== at).map(([id]) => id)
   const ids = await moved()
-  if (ids.length > 0) return ids
   await $.clock.sleep(3000)
-  return moved()
+  return [...new Set([...ids, ...(await moved())])]
 }
 
-async function ghRunOf($: $, id: string, repo: string | null, dir: string | undefined): Promise<Target[]> {
-  const out = await run($, 'gh', ['run', 'view', id, ...(repo ? ['-R', repo] : []), '--json', 'databaseId,headSha,headBranch,url'], dir)
+/** The commit of the run `gh run view` finds by `named`: its id, or `--job` and one of its jobs'. */
+async function ghRunOf($: $, named: string[], repo: string | null, dir: string | undefined): Promise<Target[]> {
+  const out = await run($, 'gh', ['run', 'view', ...named, ...(repo ? ['-R', repo] : []), '--json', 'databaseId,headSha,headBranch,url'], dir)
   const target = out === null ? null : ghRunTarget(out.stdout)
   return target === null ? [] : [target]
 }
@@ -435,16 +455,19 @@ export async function afterBash($: $, pending: Pending, output: string, agentId?
   }
   void (async () => {
     for (const t of pending.triggers) {
-      const found = t.kind === 'push' ? Promise.all((pushes.get(t) ?? []).map(p => withPr($, p))) : targetsOf($, t, pending, output)
-      const targets = await found.catch(() => [])
-      if (t.kind === 'gh-rerun' && targets.length === 0) {
-        await tell($, 'The run `gh run rerun` started again was not found: no prompt will say how it ends. Use follow_ci with `run` to follow it.', agentId).catch(() => undefined)
+      const follow = (targets: Target[]) => serial(() => followAll($, targets, commandOf(t)))
+      if (t.kind === 'gh-rerun') {
+        const { targets, unknown } = await rerunBy($, t, pending).catch(() => ({ targets: [], unknown: null }))
+        if (unknown !== null) await tellCaller($, unknown, agentId)
+        await follow(targets)
+        continue
       }
-      await serial(() => followAll($, targets, commandOf(t)))
+      const found = t.kind === 'push' ? Promise.all((pushes.get(t) ?? []).map(p => withPr($, p))) : targetsOf($, t, output)
+      await follow(await found.catch(() => []))
     }
   })().catch(() => undefined)
   for (const i of ignored) {
-    await tell($, `${i} No prompt will say how its CI ends. If it is on one of them, use follow_ci with \`repo\` (OWNER/REPO on GitHub, or its https URL).`, agentId).catch(() => undefined)
+    await tellCaller($, `${i} No prompt will say how its CI ends. If it is on one of them, use follow_ci with \`repo\` (OWNER/REPO on GitHub, or its https URL).`, agentId)
   }
 }
 
@@ -543,7 +566,7 @@ export async function followCi($: $, input: FollowInput, cwd: string): Promise<s
     const f: CiFollow = { ...target, by: 'follow_ci', since: now, changedAt: now, runs: [] }
     const [runs] = await fetchAll($, [f])
     if (runs === 'broken' || runs === null || runs === undefined) {
-      return `The runs of ${target.sha.slice(0, 8)} could not be read. ${(await readWatch($)).issues.join(' ')}`.trim()
+      return `The runs of ${target.sha.slice(0, 8)} could not be read. ${(await readWatch($)).issues.filter(isCliIssue).join(' ')}`.trim()
     }
     // The answer says what its runs stand at: only what ends from now on is told.
     const r = noticeRuns(f, runs, now, new Set(), true)

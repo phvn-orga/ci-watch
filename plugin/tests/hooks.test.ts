@@ -21,7 +21,10 @@ type Answer = { exitCode: number; stdout: string; stderr?: string } | 'missing'
 const engine = (on: any, opts: { remote?: string } = {}) => {
   const clock = mock.clock(on, { now: T0 })
   const session = mock.session(on)
+  // A row for a subagent whose loop has ended is refused.
+  on('session.append', { door: 'note' }, (_: any, e: any, next: any) => (e.agentId !== undefined && world.ended.includes(e.agentId) ? { deny: `${e.agentId} names no running loop` } : next(e)))
   const world = {
+    ended: [] as string[],
     pushed: OLD,
     bash: { stdout: '', isError: false, background: false },
     gh: (_args: string[]): Answer => ({ exitCode: 0, stdout: '[]' }),
@@ -258,26 +261,67 @@ test('gh run rerun follows that run alone', async ($, on) => {
   expect((follows())[0]?.runs.map(r => r.id)).toEqual(['51'])
 })
 
+/** gh whose runs last started as `starts` says, given how many times it was read since the command ran. */
+const ghStarting = (world: { calls: string[] }, starts: (reads: number) => Record<number, string>) => (args: string[]): Answer => {
+  if (!args.includes('databaseId,startedAt')) return ghWith(() => [])(args)
+  const ran = world.calls.indexOf('ran')
+  const reads = ran === -1 ? 0 : world.calls.slice(ran).filter(c => c.includes('databaseId,startedAt')).length
+  return { exitCode: 0, stdout: JSON.stringify(Object.entries(starts(reads)).map(([id, startedAt]) => ({ databaseId: Number(id), startedAt }))) }
+}
+
 test('gh run rerun of a run named by a variable follows the run it started again', async ($, on) => {
   const { clock, world, rows, follows } = engine(on)
-  const gh = ghWith(() => [ghRun(51, 'queued', '', { attempt: 2 })])
-  // A run started again keeps its id and starts anew.
-  const starts = () => [{ databaseId: 60, startedAt: '2026-12-23T09:50:00Z' }, { databaseId: 51, startedAt: world.calls.includes('ran') ? '2026-12-23T10:00:00Z' : '2026-12-23T09:00:00Z' }]
-  world.gh = args => (args.includes('databaseId,startedAt') ? { exitCode: 0, stdout: JSON.stringify(starts()) } : gh(args))
+  // A run started again keeps its id and starts anew, here seen at the second read alone.
+  world.gh = ghStarting(world, reads => ({ 60: '09:50', 51: reads < 2 ? '09:00' : '10:00' }))
   await start($)
   await bash($, clock, 'gh run rerun "$run" --failed')
+  await clock.advance(3000)
   expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
   expect(rows()).toEqual([])
 })
 
-test('gh run rerun of a run that is not found is told to the session', async ($, on) => {
+test('when several runs started again during a rerun by variable, the session is told and none is followed', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  // The second run shows at the second read only: the first read is not enough to tell.
+  world.gh = ghStarting(world, reads => ({ 60: reads < 2 ? '09:50' : '10:00', 51: reads < 1 ? '09:00' : '10:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run"')
+  await clock.advance(3000)
+  expect(follows()).toEqual([])
+  expect(rows()).toMatchObject([{ text: expect.stringMatching(/51.*60.*follow_ci with `run`|60.*51.*follow_ci with `run`/) }])
+})
+
+test('gh run rerun --job follows the run of that job, whatever else started again', async ($, on) => {
+  const { clock, world, rows, follows } = engine(on)
+  world.gh = ghStarting(world, reads => ({ 60: reads < 1 ? '09:50' : '10:00', 51: reads < 1 ? '09:00' : '10:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun --job 3 -R acme/shop')
+  await clock.advance(3000)
+  expect(world.calls).toContain('gh run view --job 3 -R acme/shop --json databaseId,headSha,headBranch,url')
+  expect(follows()).toMatchObject([{ sha: SHA, run: '51', by: 'gh run rerun' }])
+  expect(rows()).toEqual([])
+})
+
+test('gh run rerun of a run that is not found is told to who ran it, without saying that a run started', async ($, on) => {
   const { clock, world, rows, follows } = engine(on)
   world.gh = ghWith(() => [])
   await start($)
-  await bash($, clock, 'gh run rerun "$run"', 'sub1')
+  await bash($, clock, 'gh run rerun "$run" || true', 'sub1')
   await clock.advance(3000)
   expect(follows()).toEqual([])
-  expect(rows()).toMatchObject([{ text: expect.stringContaining('follow_ci with `run`'), agentId: 'sub1' }])
+  expect(rows()).toMatchObject([{ text: expect.stringMatching(/^If `gh run rerun` started a run again.*follow_ci with `run`/), agentId: 'sub1' }])
+})
+
+test('what a subagent that ended can no longer read is told to the main conversation', async ($, on) => {
+  const { clock, world, rows } = engine(on)
+  world.gh = ghStarting(world, () => ({ 51: '09:00' }))
+  await start($)
+  await bash($, clock, 'gh run rerun "$run"', 'sub1')
+  world.ended = ['sub1']
+  await clock.advance(3000)
+  const told = rows().filter(r => r.agentId === undefined)
+  expect(told).toMatchObject([{ text: expect.stringContaining('follow_ci with `run`') }])
+  expect(told[0]?.text).toContain('subagent')
 })
 
 test("a run cancelled by GitHub's 6 h limit is told, and so is the rerun that follows it", async ($, on) => {
@@ -358,6 +402,18 @@ test('follow_ci on a commit whose runs all ended follows nothing', async ($, on)
   const r: any = await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'acme/shop', commit: SHA } as any)
   expect(JSON.stringify(r)).toContain('All the runs of this commit have ended')
   expect(follows()).toEqual([])
+})
+
+test('follow_ci says why the runs could not be read, not which pushes are not followed', async ($, on) => {
+  const { clock, world } = engine(on, { remote: 'https://gitlab.com/acme/shop.git' })
+  world.gh = ghWith(() => [])
+  await start($)
+  await bash($, clock, 'git push')
+  const ask = async () => JSON.stringify(await $.tool.call({ tool: 'mcp__ci-watch__follow_ci', repo: 'acme/shop', commit: SHA } as any))
+  world.gh = () => ({ exitCode: 4, stdout: '', stderr: 'gh auth login' })
+  const said = await ask()
+  expect(said).toContain('could not be read. gh is not signed in')
+  expect(said).not.toContain('are not followed')
 })
 
 test('a missing gh is said once, in a toast and in /ci-watch, and the commit is let go', async ($, on) => {
